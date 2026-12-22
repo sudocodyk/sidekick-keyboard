@@ -1,11 +1,18 @@
 package com.sudocodyk.sidekickkeyboard.ime
 
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.SharedPreferences
+import android.os.Build
 import android.inputmethodservice.InputMethodService
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import com.sudocodyk.sidekickkeyboard.engine.ClipboardEditTarget
+import com.sudocodyk.sidekickkeyboard.engine.ClipboardHistoryStore
+import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcut
+import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcutHandler
 import com.sudocodyk.sidekickkeyboard.engine.InputTypeGuard
 import com.sudocodyk.sidekickkeyboard.engine.SpellEngine
 import com.sudocodyk.sidekickkeyboard.engine.TextPort
@@ -21,6 +28,15 @@ class SidekickImeService : InputMethodService() {
     private lateinit var spellEngine: SpellEngine
     private lateinit var controller: TypingSessionController
     private var barView: SidekickBarView? = null
+    private val clipboardHistory = ClipboardHistoryStore()
+    private var clipboardManager: ClipboardManager? = null
+    private var lastSeenClip: String? = null
+    private var lastSeenClipSensitive: Boolean = false
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        capturePrimaryClip()
+        barView?.refreshClipboard()
+    }
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         reloadPreferences()
@@ -44,9 +60,13 @@ class SidekickImeService : InputMethodService() {
         )
         controller.settings = prefsStore.loadSettings()
         prefsStore.registerListener(prefListener)
+        clipboardManager = getSystemService(ClipboardManager::class.java)?.also {
+            it.addPrimaryClipChangedListener(clipListener)
+        }
     }
 
     override fun onDestroy() {
+        clipboardManager?.removePrimaryClipChangedListener(clipListener)
         prefsStore.unregisterListener(prefListener)
         super.onDestroy()
     }
@@ -64,6 +84,23 @@ class SidekickImeService : InputMethodService() {
             onInsertText = { text ->
                 currentTextPort()?.let { controller.onInsertBarText(it, text) }
             },
+            onInsertEmoji = { emoji ->
+                currentTextPort()?.let { controller.onInsertBarText(it, emoji) }
+                prefsStore.addRecentEmoji(emoji)
+            },
+            onEditAction = { action -> performEditAction(action) },
+            onPasteClip = { text -> pasteFromBar(text) },
+            clipboardItems = {
+                capturePrimaryClip()
+                clipboardHistory.items()
+            },
+            freshPasteClip = {
+                capturePrimaryClip()
+                clipboardHistory.freshPasteCandidate()
+            },
+            onDismissPasteClip = { clipboardHistory.dismissFresh() },
+            onClearClipboard = { clipboardHistory.clear() },
+            recentEmojis = { prefsStore.loadRecentEmojis() },
         )
         view.applyTheme(controller.settings.theme)
         barView = view
@@ -81,6 +118,14 @@ class SidekickImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         barView?.applyTheme(controller.settings.theme)
+        capturePrimaryClip()
+        barView?.refreshClipboard()
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        capturePrimaryClip()
+        barView?.refreshClipboard()
     }
 
     override fun onFinishInput() {
@@ -108,7 +153,19 @@ class SidekickImeService : InputMethodService() {
         val ic = currentInputConnection ?: return super.onKeyDown(keyCode, event)
         updateModifierBadge(event)
 
-        // Never intercept Ctrl or Meta shortcuts (copy/paste/select-all/launcher shortcuts)
+        // Physical clipboard shortcuts: Ctrl+C / Ctrl+X / Ctrl+A / Ctrl+V / Ctrl+Z
+        val shortcut = ClipboardShortcutHandler.match(
+            keyCode = keyCode,
+            ctrlPressed = event.isCtrlPressed,
+            altPressed = event.isAltPressed,
+            metaPressed = event.isMetaPressed,
+        )
+        if (shortcut != null) {
+            barView?.collapseDrawer()
+            return ClipboardShortcutHandler.handle(shortcut, InputConnectionEditTarget(ic))
+        }
+
+        // Never intercept other Ctrl or Meta shortcuts (launcher shortcuts etc.)
         if (event.isCtrlPressed || event.isMetaPressed) {
             return super.onKeyDown(keyCode, event)
         }
@@ -159,7 +216,103 @@ class SidekickImeService : InputMethodService() {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         updateModifierBadge(event)
+        if (ClipboardShortcutHandler.match(keyCode, event.isCtrlPressed, event.isAltPressed, event.isMetaPressed) != null) {
+            return true
+        }
         return super.onKeyUp(keyCode, event)
+    }
+
+    /** Top-row Select All / Copy / Cut / Paste pills. Returns whether the editor handled it. */
+    private fun performEditAction(action: ClipboardShortcut): Boolean {
+        val ic = currentInputConnection ?: return false
+        val target = InputConnectionEditTarget(ic)
+        target.finishComposingAndResetState()
+        var handled = target.performEditAction(action)
+        if (action == ClipboardShortcut.PASTE && !handled) {
+            val clip = target.readClipboardText()
+            if (!clip.isNullOrEmpty()) {
+                target.commitText(clip)
+                handled = true
+            }
+        }
+        target.finishComposingAndResetState()
+        if (action == ClipboardShortcut.COPY || action == ClipboardShortcut.CUT) {
+            // Some editors update the clipboard asynchronously; capture shortly after.
+            barView?.postDelayed({
+                capturePrimaryClip()
+                barView?.refreshClipboard()
+            }, 150L)
+        }
+        return handled
+    }
+
+    /** Paste pill / clipboard-history item. explicit text pastes that history entry directly. */
+    private fun pasteFromBar(text: String?) {
+        val ic = currentInputConnection ?: return
+        ClipboardShortcutHandler.paste(InputConnectionEditTarget(ic), text)
+        barView?.collapseDrawer()
+    }
+
+    private fun capturePrimaryClip() {
+        val cm = clipboardManager ?: return
+        try {
+            val clip = cm.primaryClip ?: return
+            if (clip.itemCount <= 0) return
+            val desc = clip.description
+            val sensitive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                desc?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+            if (sensitive) {
+                if (!lastSeenClipSensitive) {
+                    lastSeenClipSensitive = true
+                    lastSeenClip = null
+                    clipboardHistory.record(null, sensitive = true)
+                }
+                return
+            }
+            val text = clip.getItemAt(0)?.coerceToText(this)?.toString()
+            // Only record when the system clip actually changed, so on-demand captures never
+            // re-offer a dismissed Paste pill or resurrect a cleared history.
+            if (!text.isNullOrBlank() && (lastSeenClipSensitive || text != lastSeenClip)) {
+                lastSeenClip = text
+                lastSeenClipSensitive = false
+                clipboardHistory.record(text, sensitive = false)
+            }
+        } catch (_: SecurityException) {
+            // Clipboard not readable right now; keep existing history.
+        }
+    }
+
+    private inner class InputConnectionEditTarget(
+        private val ic: InputConnection,
+    ) : ClipboardEditTarget {
+        override fun finishComposingAndResetState() {
+            controller.finishComposingForExternalAction(InputConnectionTextPort(ic))
+        }
+
+        override fun performEditAction(shortcut: ClipboardShortcut): Boolean {
+            val id = when (shortcut) {
+                ClipboardShortcut.COPY -> android.R.id.copy
+                ClipboardShortcut.CUT -> android.R.id.cut
+                ClipboardShortcut.PASTE -> android.R.id.paste
+                ClipboardShortcut.SELECT_ALL -> android.R.id.selectAll
+                ClipboardShortcut.UNDO -> android.R.id.undo
+            }
+            return ic.performContextMenuAction(id)
+        }
+
+        override fun readClipboardText(): CharSequence? {
+            val cm = clipboardManager ?: return null
+            return try {
+                val clip = cm.primaryClip ?: return null
+                if (clip.itemCount <= 0) null else clip.getItemAt(0)?.coerceToText(this@SidekickImeService)
+            } catch (_: SecurityException) {
+                null
+            }
+        }
+
+        override fun commitText(text: CharSequence) {
+            ic.commitText(text, 1)
+        }
     }
 
     private fun updateModifierBadge(event: KeyEvent) {

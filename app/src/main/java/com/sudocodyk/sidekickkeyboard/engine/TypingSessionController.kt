@@ -57,6 +57,26 @@ class TypingSessionController(
         onSuggestionsChanged(null)
     }
 
+    /**
+     * Called before clipboard/edit actions (copy, cut, paste, select all, undo) and after pasting:
+     * commits any in-progress composing word exactly as typed and clears double-space and
+     * autocorrect-undo state so the next keystroke behaves normally.
+     */
+    fun finishComposingForExternalAction(port: TextPort) {
+        if (composing.isNotEmpty()) {
+            val typed = composing.toString()
+            composing.clear()
+            port.commitText(typed)
+        } else {
+            port.finishComposingText()
+        }
+        lastSpaceAtMs = 0L
+        lastSpaceEligibleForDoubleSpace = false
+        undoState = null
+        currentSuggestions = null
+        onSuggestionsChanged(null)
+    }
+
     fun onWordChar(port: TextPort, rawChar: Char, shiftHeld: Boolean) {
         undoState = null
         lastSpaceEligibleForDoubleSpace = false

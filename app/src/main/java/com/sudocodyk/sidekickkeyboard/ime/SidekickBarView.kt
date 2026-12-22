@@ -11,9 +11,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.sudocodyk.sidekickkeyboard.engine.ClipboardHistoryStore
+import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcut
+import com.sudocodyk.sidekickkeyboard.engine.EmojiCatalog
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardTheme
 import com.sudocodyk.sidekickkeyboard.engine.SuggestionPill
 import com.sudocodyk.sidekickkeyboard.engine.SuggestionResult
@@ -22,15 +26,24 @@ import com.sudocodyk.sidekickkeyboard.engine.SuggestionResult
  * Slim, zero-dead-gap physical-QWERTY bottom bar (~46 dp) with:
  * - 3 suggestion pills while composing a word
  * - Clean quick-punctuation strip + Shift/Caps indicator badge when idle
- * - Collapsible Emoji and Symbol drawers that auto-collapse on physical typing
+ * - Quick "Paste" pill on the idle strip when a fresh clipboard clip is available
+ * - Collapsible Emoji, Symbol and Clipboard & Edit drawers that auto-collapse on physical typing
  */
 class SidekickBarView(
     context: Context,
     private val onPickSuggestion: (SuggestionPill) -> Unit,
     private val onInsertText: (String) -> Unit,
+    private val onInsertEmoji: (String) -> Unit = onInsertText,
+    private val onEditAction: (ClipboardShortcut) -> Boolean = { false },
+    private val onPasteClip: (String?) -> Unit = {},
+    private val clipboardItems: () -> List<String> = { emptyList() },
+    private val freshPasteClip: () -> String? = { null },
+    private val onDismissPasteClip: () -> Unit = {},
+    private val onClearClipboard: () -> Unit = {},
+    private val recentEmojis: () -> List<String> = { emptyList() },
 ) : LinearLayout(context) {
 
-    enum class DrawerMode { NONE, EMOJI, SYMBOLS }
+    enum class DrawerMode { NONE, EMOJI, SYMBOLS, CLIPBOARD }
 
     private data class Palette(
         val barBg: Int,
@@ -49,7 +62,7 @@ class SidekickBarView(
 
     private var theme: KeyboardTheme = KeyboardTheme.SIDEKICK_DISNEY
     private var drawerMode: DrawerMode = DrawerMode.NONE
-    private var activeEmojiCategory: Int = 0
+    private var activeEmojiCategoryId: String? = null
     private var currentSuggestions: SuggestionResult? = null
     private var shiftActive: Boolean = false
     private var capsActive: Boolean = false
@@ -58,6 +71,7 @@ class SidekickBarView(
     private val mainRow: LinearLayout
     private val leftContentContainer: LinearLayout
     private val shiftBadge: TextView
+    private val clipboardToggleBtn: TextView
     private val emojiToggleBtn: TextView
     private val symbolToggleBtn: TextView
     private val drawerContainer: LinearLayout
@@ -97,14 +111,24 @@ class SidekickBarView(
         }
         mainRow.addView(shiftBadge)
 
+        clipboardToggleBtn = buildActionButton("📋") {
+            setDrawerMode(if (drawerMode == DrawerMode.CLIPBOARD) DrawerMode.NONE else DrawerMode.CLIPBOARD)
+        }.apply { contentDescription = "Clipboard and edit" }
+        mainRow.addView(clipboardToggleBtn)
+
         emojiToggleBtn = buildActionButton("😊") {
-            setDrawerMode(if (drawerMode == DrawerMode.EMOJI) DrawerMode.NONE else DrawerMode.EMOJI)
-        }
+            if (drawerMode == DrawerMode.EMOJI) {
+                setDrawerMode(DrawerMode.NONE)
+            } else {
+                activeEmojiCategoryId = null // re-pick default (Recent if used, else Disney)
+                setDrawerMode(DrawerMode.EMOJI)
+            }
+        }.apply { contentDescription = "Emoji" }
         mainRow.addView(emojiToggleBtn)
 
         symbolToggleBtn = buildActionButton("?!#") {
             setDrawerMode(if (drawerMode == DrawerMode.SYMBOLS) DrawerMode.NONE else DrawerMode.SYMBOLS)
-        }
+        }.apply { contentDescription = "Symbols" }
         mainRow.addView(symbolToggleBtn)
 
         addView(mainRow)
@@ -134,6 +158,7 @@ class SidekickBarView(
         topHairlineView.setBackgroundColor(p.topHairline)
         drawerContainer.setBackgroundColor(p.drawerBg)
 
+        styleToggleButton(clipboardToggleBtn, drawerMode == DrawerMode.CLIPBOARD)
         styleToggleButton(emojiToggleBtn, drawerMode == DrawerMode.EMOJI)
         styleToggleButton(symbolToggleBtn, drawerMode == DrawerMode.SYMBOLS)
         shiftBadge.background = roundedRect(p.badgeBg, dp(8).toFloat())
@@ -148,6 +173,12 @@ class SidekickBarView(
     fun setSuggestions(result: SuggestionResult?) {
         currentSuggestions = result
         renderMainRow()
+    }
+
+    /** Re-reads clipboard state (quick Paste pill + clipboard drawer list). */
+    fun refreshClipboard() {
+        renderMainRow()
+        if (drawerMode == DrawerMode.CLIPBOARD) renderDrawer()
     }
 
     fun updateModifierState(shift: Boolean, caps: Boolean) {
@@ -177,6 +208,7 @@ class SidekickBarView(
 
     private fun setDrawerMode(mode: DrawerMode) {
         drawerMode = mode
+        styleToggleButton(clipboardToggleBtn, mode == DrawerMode.CLIPBOARD)
         styleToggleButton(emojiToggleBtn, mode == DrawerMode.EMOJI)
         styleToggleButton(symbolToggleBtn, mode == DrawerMode.SYMBOLS)
         if (mode == DrawerMode.NONE) {
@@ -218,71 +250,308 @@ class SidekickBarView(
                 }
                 leftContentContainer.addView(tv)
             }
-        } else {
-            // Idle single-row quick punctuation strip: , ' ! ? .
-            for (punct in QUICK_PUNCTUATION) {
-                val tv = TextView(context).apply {
-                    text = punct
-                    gravity = Gravity.CENTER
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(p.textPrimary)
-                    background = roundedRect(p.pillBg, dp(9).toFloat())
-                    layoutParams = LayoutParams(0, dp(34), 1f).apply {
-                        marginEnd = dp(5)
-                    }
-                    setOnClickListener { onInsertText(punct) }
+            return
+        }
+
+        // Idle strip: optional quick Paste pill on the left, then , ' ! ? .
+        val fresh = freshPasteClip()
+        if (!fresh.isNullOrEmpty()) {
+            val pasteGroup = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedRect(p.pillHighlightBg, dp(9).toFloat(), p.pillHighlightStroke, dp(1))
+                layoutParams = LayoutParams(0, dp(34), 2.4f).apply {
+                    marginEnd = dp(5)
                 }
-                leftContentContainer.addView(tv)
             }
+            val pasteLabel = TextView(context).apply {
+                text = ClipboardHistoryStore.pastePreviewLabel(fresh)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(p.textHighlight)
+                setPadding(dp(8), 0, dp(2), 0)
+                layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+                setOnClickListener {
+                    onPasteClip(fresh)
+                    onDismissPasteClip()
+                    refreshClipboard()
+                }
+            }
+            val dismiss = TextView(context).apply {
+                text = "×"
+                gravity = Gravity.CENTER
+                contentDescription = "Dismiss paste suggestion"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTextColor(p.textSecondary)
+                setPadding(dp(4), 0, dp(8), 0)
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT)
+                setOnClickListener {
+                    onDismissPasteClip()
+                    refreshClipboard()
+                }
+            }
+            pasteGroup.addView(pasteLabel)
+            pasteGroup.addView(dismiss)
+            leftContentContainer.addView(pasteGroup)
+        }
+
+        for (punct in QUICK_PUNCTUATION) {
+            val tv = TextView(context).apply {
+                text = punct
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(p.textPrimary)
+                background = roundedRect(p.pillBg, dp(9).toFloat())
+                layoutParams = LayoutParams(0, dp(34), 1f).apply {
+                    marginEnd = dp(5)
+                }
+                setOnClickListener { onInsertText(punct) }
+            }
+            leftContentContainer.addView(tv)
         }
     }
 
     private fun renderDrawer() {
         drawerContainer.removeAllViews()
-        val p = palette()
-
-        if (drawerMode == DrawerMode.EMOJI) {
-            // Category tabs
-            val tabRow = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(34))
-                setPadding(dp(6), dp(3), dp(6), dp(3))
-            }
-            EMOJI_CATEGORIES.forEachIndexed { idx, (label, _) ->
-                val selected = idx == activeEmojiCategory
-                val tab = TextView(context).apply {
-                    text = label
-                    gravity = Gravity.CENTER
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                    setTextColor(if (selected) p.textHighlight else p.textSecondary)
-                    background = if (selected) {
-                        roundedRect(p.pillHighlightBg, dp(8).toFloat(), p.pillHighlightStroke, dp(1))
-                    } else {
-                        null
-                    }
-                    layoutParams = LayoutParams(0, dp(28), 1f).apply {
-                        marginEnd = dp(4)
-                    }
-                    setOnClickListener {
-                        activeEmojiCategory = idx
-                        renderDrawer()
-                    }
-                }
-                tabRow.addView(tab)
-            }
-            drawerContainer.addView(tabRow)
-
-            val emojis = EMOJI_CATEGORIES[activeEmojiCategory].second
-            drawerContainer.addView(buildCompactGrid(emojis, columns = 8, textSizeSp = 20f))
-        } else if (drawerMode == DrawerMode.SYMBOLS) {
-            drawerContainer.addView(buildCompactGrid(SYMBOLS, columns = 8, textSizeSp = 16f))
+        when (drawerMode) {
+            DrawerMode.EMOJI -> renderEmojiDrawer()
+            DrawerMode.SYMBOLS -> drawerContainer.addView(buildCompactGrid(SYMBOLS, columns = 8, textSizeSp = 16f) { onInsertText(it) })
+            DrawerMode.CLIPBOARD -> renderClipboardDrawer()
+            DrawerMode.NONE -> Unit
         }
     }
 
-    private fun buildCompactGrid(items: List<String>, columns: Int, textSizeSp: Float): View {
+    // ---------------------------------------------------------------- Emoji drawer
+
+    private fun renderEmojiDrawer() {
+        val p = palette()
+        val recent = recentEmojis()
+        val activeId = activeEmojiCategoryId ?: EmojiCatalog.defaultCategoryId(recent)
+        activeEmojiCategoryId = activeId
+
+        val tabRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT)
+        }
+        for (cat in EmojiCatalog.categories) {
+            val selected = cat.id == activeId
+            val tab = TextView(context).apply {
+                text = cat.icon
+                gravity = Gravity.CENTER
+                contentDescription = cat.label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                alpha = if (selected) 1f else 0.7f
+                background = if (selected) {
+                    roundedRect(p.pillHighlightBg, dp(8).toFloat(), p.pillHighlightStroke, dp(1))
+                } else {
+                    null
+                }
+                layoutParams = LayoutParams(dp(44), dp(30)).apply {
+                    marginEnd = dp(4)
+                }
+                setOnClickListener {
+                    activeEmojiCategoryId = cat.id
+                    renderDrawer()
+                }
+            }
+            tabRow.addView(tab)
+        }
+        val tabScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(36))
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+            addView(tabRow)
+        }
+        drawerContainer.addView(tabScroll)
+
+        val activeCat = EmojiCatalog.categories.firstOrNull { it.id == activeId } ?: EmojiCatalog.categories[1]
+        val emojis = if (activeCat.id == EmojiCatalog.RECENT_ID) recent else activeCat.emojis
+
+        val header = TextView(context).apply {
+            text = activeCat.label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.textSecondary)
+            setPadding(dp(10), 0, dp(6), dp(2))
+        }
+        drawerContainer.addView(header)
+
+        val content: View = if (emojis.isEmpty()) {
+            TextView(context).apply {
+                text = "Emoji you use will show up here"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(p.textSecondary)
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(80))
+            }
+        } else {
+            buildCompactGrid(emojis, columns = 8, textSizeSp = 22f) { emoji ->
+                onInsertEmoji(emoji)
+            }
+        }
+        drawerContainer.addView(wrapScrollable(content, maxHeightDp = 168))
+    }
+
+    // ---------------------------------------------------------------- Clipboard & Edit drawer
+
+    private fun renderClipboardDrawer() {
+        val p = palette()
+
+        val actions = listOf(
+            "Select All" to ClipboardShortcut.SELECT_ALL,
+            "Copy" to ClipboardShortcut.COPY,
+            "Cut" to ClipboardShortcut.CUT,
+            "Paste" to ClipboardShortcut.PASTE,
+        )
+        val actionRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(40))
+            setPadding(dp(6), dp(4), dp(6), dp(2))
+        }
+        for ((label, action) in actions) {
+            val pill = TextView(context).apply {
+                text = label
+                gravity = Gravity.CENTER
+                maxLines = 1
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (action == ClipboardShortcut.PASTE) p.textHighlight else p.textPrimary)
+                background = if (action == ClipboardShortcut.PASTE) {
+                    roundedRect(p.pillHighlightBg, dp(9).toFloat(), p.pillHighlightStroke, dp(1))
+                } else {
+                    roundedRect(p.keyBg, dp(9).toFloat())
+                }
+                layoutParams = LayoutParams(0, dp(32), 1f).apply {
+                    marginEnd = dp(5)
+                }
+                setOnClickListener { v ->
+                    val ok = onEditAction(action)
+                    flashFeedback(v as TextView, label, action, ok)
+                    if (action == ClipboardShortcut.PASTE) {
+                        onDismissPasteClip()
+                        postDelayed({ if (drawerMode == DrawerMode.CLIPBOARD) collapseDrawer() }, 450L)
+                    }
+                    renderMainRow()
+                }
+            }
+            actionRow.addView(pill)
+        }
+        drawerContainer.addView(actionRow)
+
+        val items = clipboardItems()
+        val headerRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(26))
+            setPadding(dp(10), 0, dp(8), 0)
+        }
+        headerRow.addView(TextView(context).apply {
+            text = "Clipboard history"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.textSecondary)
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (items.isNotEmpty()) {
+            headerRow.addView(TextView(context).apply {
+                text = "Clear"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(p.textHighlight)
+                setPadding(dp(10), dp(2), dp(10), dp(2))
+                background = roundedRect(p.pillBg, dp(8).toFloat())
+                setOnClickListener {
+                    onClearClipboard()
+                    renderDrawer()
+                    renderMainRow()
+                }
+            })
+        }
+        drawerContainer.addView(headerRow)
+
+        val list = LinearLayout(context).apply {
+            orientation = VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            setPadding(dp(6), dp(2), dp(6), dp(6))
+        }
+        if (items.isEmpty()) {
+            list.addView(TextView(context).apply {
+                text = "Nothing copied yet. Copy text, then tap 📋 to paste it."
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(p.textSecondary)
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(56))
+            })
+        } else {
+            for (clip in items) {
+                list.addView(TextView(context).apply {
+                    text = clip.trim().replace(Regex("\\s+"), " ")
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(p.textPrimary)
+                    background = roundedRect(p.keyBg, dp(8).toFloat())
+                    setPadding(dp(12), 0, dp(12), 0)
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(36)).apply {
+                        bottomMargin = dp(4)
+                    }
+                    setOnClickListener {
+                        onPasteClip(clip)
+                        onDismissPasteClip()
+                        collapseDrawer()
+                        renderMainRow()
+                    }
+                })
+            }
+        }
+        drawerContainer.addView(wrapScrollable(list, maxHeightDp = 124))
+    }
+
+    private fun flashFeedback(view: TextView, original: String, action: ClipboardShortcut, ok: Boolean) {
+        view.text = when {
+            !ok && action != ClipboardShortcut.PASTE -> "—"
+            action == ClipboardShortcut.COPY -> "Copied ✓"
+            action == ClipboardShortcut.CUT -> "Cut ✓"
+            action == ClipboardShortcut.SELECT_ALL -> "Selected ✓"
+            action == ClipboardShortcut.PASTE -> "Pasted ✓"
+            else -> original
+        }
+        view.postDelayed({ view.text = original }, 700L)
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /** Wraps content in a vertical ScrollView capped at [maxHeightDp] so drawers stay compact. */
+    private fun wrapScrollable(content: View, maxHeightDp: Int): View {
+        val maxPx = dp(maxHeightDp)
+        return object : ScrollView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(
+                    widthMeasureSpec,
+                    MeasureSpec.makeMeasureSpec(maxPx, MeasureSpec.AT_MOST),
+                )
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            addView(content, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun buildCompactGrid(
+        items: List<String>,
+        columns: Int,
+        textSizeSp: Float,
+        onTap: (String) -> Unit,
+    ): View {
         val p = palette()
         val grid = LinearLayout(context).apply {
             orientation = VERTICAL
@@ -308,7 +577,7 @@ class SidekickBarView(
                     layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
                         marginEnd = dp(4)
                     }
-                    setOnClickListener { onInsertText(item) }
+                    setOnClickListener { onTap(item) }
                 }
                 row.addView(cell)
             }
@@ -399,13 +668,6 @@ class SidekickBarView(
             ")", "/", ":", ";", "\"", "~", "_", "=",
             "*", "[", "]", "{", "}", "<", ">", "\\",
             "|", "^", "°", "•", "€", "£", "¥", "—"
-        )
-
-        private val EMOJI_CATEGORIES = listOf(
-            "😊" to listOf("😀", "😂", "🤣", "😊", "😍", "🥰", "😘", "😎", "🤔", "😅", "😭", "😮", "😴", "🥳", "🤩", "🙏"),
-            "❤️" to listOf("❤️", "🧡", "💛", "💚", "💙", "💜", "🤍", "✨", "🔥", "🎉", "🎊", "👍", "👎", "👏", "🙌", "🫶"),
-            "🏰" to listOf("🏰", "🎆", "🎇", "🎢", "🎡", "🎠", "🐭", "🎀", "👑", "🪄", "🌟", "⛵", "🌴", "☀️", "🌈", "🍿"),
-            "🍔" to listOf("☕", "🍕", "🍔", "🍟", "🌮", "🍦", "🍩", "🍪", "🥨", "🥤", "🍺", "🥂", "✈️", "🚗", "📱", "📸"),
         )
     }
 }

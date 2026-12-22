@@ -3,6 +3,7 @@ package com.sudocodyk.sidekickkeyboard.prefs
 import android.content.Context
 import android.content.SharedPreferences
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardSettings
+import com.sudocodyk.sidekickkeyboard.engine.EmojiCatalog
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardTheme
 
 class PreferencesStore(context: Context) {
@@ -45,6 +46,15 @@ class PreferencesStore(context: Context) {
         return updated
     }
 
+    fun loadRecentEmojis(): List<String> =
+        EmojiCatalog.decodeRecent(prefs.getString(KEY_RECENT_EMOJIS, null))
+
+    fun addRecentEmoji(emoji: String): List<String> {
+        val updated = EmojiCatalog.addRecent(loadRecentEmojis(), emoji)
+        prefs.edit().putString(KEY_RECENT_EMOJIS, EmojiCatalog.encodeRecent(updated)).apply()
+        return updated
+    }
+
     fun registerListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
     }
@@ -61,5 +71,6 @@ class PreferencesStore(context: Context) {
         private const val KEY_SMART_CONTRACTIONS = "smart_contractions"
         private const val KEY_THEME = "keyboard_theme"
         private const val KEY_PERSONAL_WORDS = "personal_words"
+        private const val KEY_RECENT_EMOJIS = "recent_emojis"
     }
 }
