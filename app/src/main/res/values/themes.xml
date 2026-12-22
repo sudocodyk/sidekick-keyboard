@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SidekickKeyboard" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#131B3E</item>
+        <item name="android:navigationBarColor">#131B3E</item>
+    </style>
+</resources>

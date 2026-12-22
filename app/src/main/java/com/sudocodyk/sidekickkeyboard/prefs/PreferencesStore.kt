@@ -1,0 +1,65 @@
+package com.sudocodyk.sidekickkeyboard.prefs
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.sudocodyk.sidekickkeyboard.engine.KeyboardSettings
+import com.sudocodyk.sidekickkeyboard.engine.KeyboardTheme
+
+class PreferencesStore(context: Context) {
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun loadSettings(): KeyboardSettings = KeyboardSettings(
+        doubleSpacePeriod = prefs.getBoolean(KEY_DOUBLE_SPACE, true),
+        autocorrectOnSpace = prefs.getBoolean(KEY_AUTOCORRECT, true),
+        autoCapitalize = prefs.getBoolean(KEY_AUTO_CAP, true),
+        smartContractions = prefs.getBoolean(KEY_SMART_CONTRACTIONS, true),
+        theme = KeyboardTheme.fromId(prefs.getString(KEY_THEME, KeyboardTheme.SIDEKICK_DISNEY.id)),
+    )
+
+    fun saveSettings(settings: KeyboardSettings) {
+        prefs.edit()
+            .putBoolean(KEY_DOUBLE_SPACE, settings.doubleSpacePeriod)
+            .putBoolean(KEY_AUTOCORRECT, settings.autocorrectOnSpace)
+            .putBoolean(KEY_AUTO_CAP, settings.autoCapitalize)
+            .putBoolean(KEY_SMART_CONTRACTIONS, settings.smartContractions)
+            .putString(KEY_THEME, settings.theme.id)
+            .apply()
+    }
+
+    fun loadPersonalWords(): Set<String> =
+        prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet())?.toSet() ?: emptySet()
+
+    fun addPersonalWord(word: String): Set<String> {
+        val clean = word.trim().lowercase()
+        if (clean.isEmpty()) return loadPersonalWords()
+        val updated = loadPersonalWords().toMutableSet().apply { add(clean) }
+        prefs.edit().putStringSet(KEY_PERSONAL_WORDS, updated).apply()
+        return updated
+    }
+
+    fun removePersonalWord(word: String): Set<String> {
+        val clean = word.trim().lowercase()
+        val updated = loadPersonalWords().toMutableSet().apply { remove(clean) }
+        prefs.edit().putStringSet(KEY_PERSONAL_WORDS, updated).apply()
+        return updated
+    }
+
+    fun registerListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun unregisterListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    companion object {
+        private const val PREFS_NAME = "sidekick_qwerty_prefs"
+        private const val KEY_DOUBLE_SPACE = "double_space_period"
+        private const val KEY_AUTOCORRECT = "autocorrect_on_space"
+        private const val KEY_AUTO_CAP = "auto_capitalize"
+        private const val KEY_SMART_CONTRACTIONS = "smart_contractions"
+        private const val KEY_THEME = "keyboard_theme"
+        private const val KEY_PERSONAL_WORDS = "personal_words"
+    }
+}

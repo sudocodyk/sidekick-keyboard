@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sidekick QWERTY</string>
+    <string name="ime_name">Sidekick QWERTY</string>
+    <string name="subtype_en_us">English (US) · Physical QWERTY</string>
+</resources>

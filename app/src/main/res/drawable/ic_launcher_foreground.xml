@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer keycap frame -->
+    <path
+        android:fillColor="#121A3D"
+        android:strokeColor="#E8C15A"
+        android:strokeWidth="2.5"
+        android:pathData="M24,33 h60 a8,8 0 0 1 8,8 v26 a8,8 0 0 1 -8,8 h-60 a8,8 0 0 1 -8,-8 v-26 a8,8 0 0 1 8,-8 z" />
+    <!-- Top row keycaps -->
+    <path android:fillColor="#F5EEDB" android:pathData="M24,40 h8 a2,2 0 0 1 2,2 v6 a2,2 0 0 1 -2,2 h-8 a2,2 0 0 1 -2,-2 v-6 a2,2 0 0 1 2,-2 z" />
+    <path android:fillColor="#F5EEDB" android:pathData="M37,40 h8 a2,2 0 0 1 2,2 v6 a2,2 0 0 1 -2,2 h-8 a2,2 0 0 1 -2,-2 v-6 a2,2 0 0 1 2,-2 z" />
+    <path android:fillColor="#F5EEDB" android:pathData="M50,40 h8 a2,2 0 0 1 2,2 v6 a2,2 0 0 1 -2,2 h-8 a2,2 0 0 1 -2,-2 v-6 a2,2 0 0 1 2,-2 z" />
+    <path android:fillColor="#F5EEDB" android:pathData="M63,40 h8 a2,2 0 0 1 2,2 v6 a2,2 0 0 1 -2,2 h-8 a2,2 0 0 1 -2,-2 v-6 a2,2 0 0 1 2,-2 z" />
+    <path android:fillColor="#F5EEDB" android:pathData="M76,40 h8 a2,2 0 0 1 2,2 v6 a2,2 0 0 1 -2,2 h-8 a2,2 0 0 1 -2,-2 v-6 a2,2 0 0 1 2,-2 z" />
+    <!-- Spacebar highlighted in gold -->
+    <path android:fillColor="#E8C15A" android:pathData="M34,56 h40 a3,3 0 0 1 3,3 v6 a3,3 0 0 1 -3,3 h-40 a3,3 0 0 1 -3,-3 v-6 a3,3 0 0 1 3,-3 z" />
+</vector>
