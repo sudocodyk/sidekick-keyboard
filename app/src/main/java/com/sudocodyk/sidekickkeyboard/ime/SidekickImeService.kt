@@ -14,6 +14,7 @@ import com.sudocodyk.sidekickkeyboard.engine.ClipboardHistoryStore
 import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcut
 import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcutHandler
 import com.sudocodyk.sidekickkeyboard.engine.InputTypeGuard
+import com.sudocodyk.sidekickkeyboard.engine.NumericFieldDetector
 import com.sudocodyk.sidekickkeyboard.engine.SpellEngine
 import com.sudocodyk.sidekickkeyboard.engine.TextPort
 import com.sudocodyk.sidekickkeyboard.engine.TypingSessionController
@@ -32,6 +33,7 @@ class SidekickImeService : InputMethodService() {
     private var clipboardManager: ClipboardManager? = null
     private var lastSeenClip: String? = null
     private var lastSeenClipSensitive: Boolean = false
+    private var currentInputType: Int = InputTypeGuard.TYPE_NULL
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         capturePrimaryClip()
@@ -101,6 +103,8 @@ class SidekickImeService : InputMethodService() {
             onDismissPasteClip = { clipboardHistory.dismissFresh() },
             onClearClipboard = { clipboardHistory.clear() },
             recentEmojis = { prefsStore.loadRecentEmojis() },
+            onNumpadBackspace = { numpadBackspace() },
+            onNumpadEnter = { numpadEnter() },
         )
         view.applyTheme(controller.settings.theme)
         barView = view
@@ -110,7 +114,8 @@ class SidekickImeService : InputMethodService() {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         reloadPreferences()
-        val policy = InputTypeGuard.evaluate(attribute?.inputType ?: InputTypeGuard.TYPE_NULL)
+        currentInputType = attribute?.inputType ?: InputTypeGuard.TYPE_NULL
+        val policy = InputTypeGuard.evaluate(currentInputType)
         controller.resetSession(policy)
         barView?.collapseDrawer()
     }
@@ -120,6 +125,47 @@ class SidekickImeService : InputMethodService() {
         barView?.applyTheme(controller.settings.theme)
         capturePrimaryClip()
         barView?.refreshClipboard()
+        applyNumpadForField(info?.inputType ?: currentInputType)
+    }
+
+    /** Auto-opens the 123 keypad for number/phone/date fields; collapses it for normal text fields. */
+    private fun applyNumpadForField(inputType: Int) {
+        currentInputType = inputType
+        val bar = barView ?: return
+        bar.setNumpadPhoneMode(NumericFieldDetector.isPhoneField(inputType))
+        if (NumericFieldDetector.shouldAutoOpenNumpad(inputType)) {
+            bar.openNumpad(NumericFieldDetector.isPhoneField(inputType))
+        } else if (bar.isNumpadOpen && (inputType and InputTypeGuard.TYPE_MASK_CLASS) == InputTypeGuard.TYPE_CLASS_TEXT) {
+            bar.collapseDrawer()
+        }
+    }
+
+    /** 123 keypad backspace: same path as the physical Backspace key (keeps autocorrect-undo working). */
+    private fun numpadBackspace() {
+        val ic = currentInputConnection ?: return
+        val port = InputConnectionTextPort(ic)
+        if (controller.onBackspace(port)) {
+            return
+        }
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+            return
+        }
+        val before = ic.getTextBeforeCursor(2, 0) ?: ""
+        // Delete a full surrogate pair (e.g. emoji) in one tap.
+        val count = if (before.length == 2 && Character.isSurrogatePair(before[0], before[1])) 2 else 1
+        ic.deleteSurroundingText(count, 0)
+    }
+
+    /** 123 keypad Enter/Done: performs the field's IME action, falling back to a newline. */
+    private fun numpadEnter() {
+        val ic = currentInputConnection ?: return
+        controller.onEnterBeforeDefault(InputConnectionTextPort(ic))
+        if (!sendDefaultEditorAction(true)) {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        }
     }
 
     override fun onWindowShown() {
@@ -179,7 +225,10 @@ class SidekickImeService : InputMethodService() {
 
         when (keyCode) {
             KeyEvent.KEYCODE_SPACE -> {
-                barView?.collapseDrawer()
+                // Keep an auto-opened keypad visible while filling in a numeric/phone field.
+                if (!(barView?.isNumpadOpen == true && NumericFieldDetector.shouldAutoOpenNumpad(currentInputType))) {
+                    barView?.collapseDrawer()
+                }
                 controller.onSpace(port)
                 return true
             }
@@ -202,7 +251,13 @@ class SidekickImeService : InputMethodService() {
         }
 
         val ch = unicode.toChar()
-        barView?.collapseDrawer()
+        if (barView?.isNumpadOpen == true) {
+            if (NumericFieldDetector.shouldCollapseNumpadOnPhysicalChar(currentInputType, ch)) {
+                barView?.collapseDrawer()
+            }
+        } else {
+            barView?.collapseDrawer()
+        }
 
         return if (!event.isAltPressed && (ch.isLetter() || ch == '\'')) {
             val shiftHeld = event.isShiftPressed || event.isCapsLockOn

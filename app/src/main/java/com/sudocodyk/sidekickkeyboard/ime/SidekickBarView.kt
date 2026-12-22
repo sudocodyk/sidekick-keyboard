@@ -4,9 +4,13 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.text.TextUtils
 import android.util.TypedValue
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.HorizontalScrollView
@@ -19,6 +23,9 @@ import com.sudocodyk.sidekickkeyboard.engine.ClipboardHistoryStore
 import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcut
 import com.sudocodyk.sidekickkeyboard.engine.EmojiCatalog
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardTheme
+import com.sudocodyk.sidekickkeyboard.engine.NumpadAction
+import com.sudocodyk.sidekickkeyboard.engine.NumpadKey
+import com.sudocodyk.sidekickkeyboard.engine.NumpadLayout
 import com.sudocodyk.sidekickkeyboard.engine.SuggestionPill
 import com.sudocodyk.sidekickkeyboard.engine.SuggestionResult
 
@@ -41,9 +48,11 @@ class SidekickBarView(
     private val onDismissPasteClip: () -> Unit = {},
     private val onClearClipboard: () -> Unit = {},
     private val recentEmojis: () -> List<String> = { emptyList() },
+    private val onNumpadBackspace: () -> Unit = {},
+    private val onNumpadEnter: () -> Unit = {},
 ) : LinearLayout(context) {
 
-    enum class DrawerMode { NONE, EMOJI, SYMBOLS, CLIPBOARD }
+    enum class DrawerMode { NONE, EMOJI, SYMBOLS, CLIPBOARD, NUMPAD }
 
     private data class Palette(
         val barBg: Int,
@@ -58,6 +67,8 @@ class SidekickBarView(
         val badgeText: Int,
         val drawerBg: Int,
         val keyBg: Int,
+        val keyPressedBg: Int,
+        val actionKeyBg: Int,
     )
 
     private var theme: KeyboardTheme = KeyboardTheme.SIDEKICK_DISNEY
@@ -66,6 +77,8 @@ class SidekickBarView(
     private var currentSuggestions: SuggestionResult? = null
     private var shiftActive: Boolean = false
     private var capsActive: Boolean = false
+    private var numpadPhoneMode: Boolean = false
+    private val repeatHandler = Handler(Looper.getMainLooper())
 
     private val topHairlineView: View
     private val mainRow: LinearLayout
@@ -74,6 +87,7 @@ class SidekickBarView(
     private val clipboardToggleBtn: TextView
     private val emojiToggleBtn: TextView
     private val symbolToggleBtn: TextView
+    private val numpadToggleBtn: TextView
     private val drawerContainer: LinearLayout
 
     init {
@@ -126,6 +140,11 @@ class SidekickBarView(
         }.apply { contentDescription = "Emoji" }
         mainRow.addView(emojiToggleBtn)
 
+        numpadToggleBtn = buildActionButton("123") {
+            setDrawerMode(if (drawerMode == DrawerMode.NUMPAD) DrawerMode.NONE else DrawerMode.NUMPAD)
+        }.apply { contentDescription = "Number keypad" }
+        mainRow.addView(numpadToggleBtn)
+
         symbolToggleBtn = buildActionButton("?!#") {
             setDrawerMode(if (drawerMode == DrawerMode.SYMBOLS) DrawerMode.NONE else DrawerMode.SYMBOLS)
         }.apply { contentDescription = "Symbols" }
@@ -161,6 +180,7 @@ class SidekickBarView(
         styleToggleButton(clipboardToggleBtn, drawerMode == DrawerMode.CLIPBOARD)
         styleToggleButton(emojiToggleBtn, drawerMode == DrawerMode.EMOJI)
         styleToggleButton(symbolToggleBtn, drawerMode == DrawerMode.SYMBOLS)
+        styleToggleButton(numpadToggleBtn, drawerMode == DrawerMode.NUMPAD)
         shiftBadge.background = roundedRect(p.badgeBg, dp(8).toFloat())
         shiftBadge.setTextColor(p.badgeText)
 
@@ -206,11 +226,27 @@ class SidekickBarView(
         }
     }
 
+    val isNumpadOpen: Boolean get() = drawerMode == DrawerMode.NUMPAD
+
+    /** Opens the 123 Number Keypad drawer (used for automatic open on numeric/phone fields). */
+    fun openNumpad(phoneMode: Boolean) {
+        numpadPhoneMode = phoneMode
+        if (drawerMode == DrawerMode.NUMPAD) renderDrawer() else setDrawerMode(DrawerMode.NUMPAD)
+    }
+
+    /** Sets the keypad layout for the current field (phone fields show * and # on the bottom row). */
+    fun setNumpadPhoneMode(phoneMode: Boolean) {
+        if (numpadPhoneMode == phoneMode) return
+        numpadPhoneMode = phoneMode
+        if (drawerMode == DrawerMode.NUMPAD) renderDrawer()
+    }
+
     private fun setDrawerMode(mode: DrawerMode) {
         drawerMode = mode
         styleToggleButton(clipboardToggleBtn, mode == DrawerMode.CLIPBOARD)
         styleToggleButton(emojiToggleBtn, mode == DrawerMode.EMOJI)
         styleToggleButton(symbolToggleBtn, mode == DrawerMode.SYMBOLS)
+        styleToggleButton(numpadToggleBtn, mode == DrawerMode.NUMPAD)
         if (mode == DrawerMode.NONE) {
             drawerContainer.visibility = View.GONE
             drawerContainer.removeAllViews()
@@ -321,6 +357,7 @@ class SidekickBarView(
             DrawerMode.EMOJI -> renderEmojiDrawer()
             DrawerMode.SYMBOLS -> drawerContainer.addView(buildCompactGrid(SYMBOLS, columns = 8, textSizeSp = 16f) { onInsertText(it) })
             DrawerMode.CLIPBOARD -> renderClipboardDrawer()
+            DrawerMode.NUMPAD -> renderNumpadDrawer()
             DrawerMode.NONE -> Unit
         }
     }
@@ -395,6 +432,130 @@ class SidekickBarView(
             }
         }
         drawerContainer.addView(wrapScrollable(content, maxHeightDp = 168))
+    }
+
+    // ---------------------------------------------------------------- 123 Number Keypad drawer
+
+    private fun renderNumpadDrawer() {
+        val grid = LinearLayout(context).apply {
+            orientation = VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            setPadding(dp(6), dp(5), dp(6), dp(3))
+        }
+        for (rowKeys in NumpadLayout.rows(numpadPhoneMode)) {
+            val row = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(NUMPAD_ROW_HEIGHT_DP)).apply {
+                    bottomMargin = dp(NUMPAD_ROW_GAP_DP)
+                }
+            }
+            for (key in rowKeys) {
+                row.addView(buildNumpadKey(key))
+            }
+            grid.addView(row)
+        }
+        drawerContainer.addView(grid)
+    }
+
+    private fun buildNumpadKey(key: NumpadKey): TextView {
+        val p = palette()
+        val isDigit = key.action == NumpadAction.TEXT && key.label.length == 1 && key.label[0].isDigit()
+        return TextView(context).apply {
+            text = key.label
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isDigit) 22f else 19f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (key.isAccent) p.textHighlight else p.textPrimary)
+            background = keyBackground(if (key.isAccent && !isDigit) p.actionKeyBg else p.keyBg, p.keyPressedBg)
+            isClickable = true
+            contentDescription = when (key.action) {
+                NumpadAction.BACKSPACE -> "Backspace"
+                NumpadAction.ENTER -> "Enter"
+                NumpadAction.TEXT -> key.label
+            }
+            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            }
+            when (key.action) {
+                NumpadAction.BACKSPACE -> attachHoldToRepeat(this) { onNumpadBackspace() }
+                NumpadAction.ENTER -> setOnClickListener {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                    onNumpadEnter()
+                }
+                NumpadAction.TEXT -> {
+                    setOnClickListener {
+                        performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                        onInsertText(key.output)
+                    }
+                    val alt = key.longPressOutput
+                    if (alt != null) {
+                        setOnLongClickListener {
+                            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                            onInsertText(alt)
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Rounded keycap with a visible pressed state. */
+    private fun keyBackground(normal: Int, pressed: Int): StateListDrawable =
+        StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), roundedRect(pressed, dp(10).toFloat()))
+            addState(intArrayOf(), roundedRect(normal, dp(10).toFloat()))
+        }
+
+    /** Tap deletes once; holding repeats the delete until the finger lifts or leaves the key. */
+    @Suppress("ClickableViewAccessibility")
+    private fun attachHoldToRepeat(view: TextView, action: () -> Unit) {
+        var repeating = false
+        val repeater = object : Runnable {
+            override fun run() {
+                if (!repeating) return
+                action()
+                repeatHandler.postDelayed(this, NUMPAD_REPEAT_INTERVAL_MS)
+            }
+        }
+        fun stop() {
+            repeating = false
+            repeatHandler.removeCallbacks(repeater)
+            view.isPressed = false
+        }
+        view.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                    action()
+                    repeating = true
+                    repeatHandler.removeCallbacks(repeater)
+                    repeatHandler.postDelayed(repeater, NUMPAD_REPEAT_START_DELAY_MS)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (ev.x < 0 || ev.y < 0 || ev.x > v.width || ev.y > v.height) stop()
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    stop()
+                    v.performClick()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    stop()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        repeatHandler.removeCallbacksAndMessages(null)
+        super.onDetachedFromWindow()
     }
 
     // ---------------------------------------------------------------- Clipboard & Edit drawer
@@ -600,7 +761,7 @@ class SidekickBarView(
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LayoutParams(dp(40), dp(34)).apply {
+            layoutParams = LayoutParams(dp(38), dp(34)).apply {
                 marginStart = dp(4)
             }
             setOnClickListener { onClick() }
@@ -630,6 +791,8 @@ class SidekickBarView(
             badgeText = Color.parseColor("#141D42"),
             drawerBg = Color.parseColor("#141D42"),
             keyBg = Color.parseColor("#223069"),
+            keyPressedBg = Color.parseColor("#3A4E9E"),
+            actionKeyBg = Color.parseColor("#2B3B7C"),
         )
         KeyboardTheme.DARK_SLATE -> Palette(
             barBg = Color.parseColor("#1C1F26"),
@@ -644,6 +807,8 @@ class SidekickBarView(
             badgeText = Color.parseColor("#10141C"),
             drawerBg = Color.parseColor("#15181E"),
             keyBg = Color.parseColor("#252A34"),
+            keyPressedBg = Color.parseColor("#3A4658"),
+            actionKeyBg = Color.parseColor("#2C3442"),
         )
     }
 
@@ -661,6 +826,11 @@ class SidekickBarView(
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
     companion object {
+        private const val NUMPAD_ROW_HEIGHT_DP = 44
+        private const val NUMPAD_ROW_GAP_DP = 4
+        private const val NUMPAD_REPEAT_START_DELAY_MS = 400L
+        private const val NUMPAD_REPEAT_INTERVAL_MS = 55L
+
         private val QUICK_PUNCTUATION = listOf(",", "'", "!", "?", ".")
 
         private val SYMBOLS = listOf(
