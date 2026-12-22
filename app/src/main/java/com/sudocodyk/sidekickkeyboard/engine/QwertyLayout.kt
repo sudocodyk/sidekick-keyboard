@@ -62,4 +62,12 @@ object QwertyLayout {
         }
         return dp[m][n]
     }
+
+    /** True when two distinct letter keys are neighbours on the QWERTY grid (incl. diagonals). */
+    fun areAdjacentKeys(a: Char, b: Char): Boolean {
+        if (a == b) return false
+        val ca = coords[a] ?: return false
+        val cb = coords[b] ?: return false
+        return hypot(ca.first - cb.first, ca.second - cb.second) <= 1.55
+    }
 }

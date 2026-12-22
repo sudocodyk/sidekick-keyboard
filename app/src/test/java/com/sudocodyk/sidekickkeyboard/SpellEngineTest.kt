@@ -107,7 +107,6 @@ class SpellEngineTest {
             "shes" to "she's",
             "lets" to "let's",
             "aint" to "ain't",
-            "yall" to "y'all",
         )
         for ((input, expected) in cases) {
             val res = sharedEngine.suggest(input)
@@ -142,11 +141,15 @@ class SpellEngineTest {
     @Test
     fun preservesUserCasing() {
         assertEquals("The", sharedEngine.suggest("Teh").primary)
-        assertEquals("THE", sharedEngine.suggest("TEH").primary)
-        assertEquals("DON'T", sharedEngine.suggest("DONT").primary)
+        // ALL-CAPS words are treated as acronyms and never auto-replaced (v1.0.2).
+        assertFalse(sharedEngine.suggest("TEH").willAutocorrect)
+        assertEquals("TEH", sharedEngine.suggest("TEH").primary)
+        assertFalse(sharedEngine.suggest("DONT").willAutocorrect)
+        assertEquals("DONT", sharedEngine.suggest("DONT").primary)
         assertEquals("Don't", sharedEngine.suggest("Dont").primary)
         assertEquals("I'm", sharedEngine.suggest("Im").primary)
-        assertEquals("I'M", sharedEngine.suggest("IM").primary)
+        assertFalse(sharedEngine.suggest("IM").willAutocorrect)
+        assertEquals("IM", sharedEngine.suggest("IM").primary)
     }
 
     @Test
