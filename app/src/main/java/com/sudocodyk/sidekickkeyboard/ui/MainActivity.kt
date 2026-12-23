@@ -63,6 +63,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sudocodyk.sidekickkeyboard.BuildConfig
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardSettings
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardTheme
+import com.sudocodyk.sidekickkeyboard.engine.TextShortcut
 import com.sudocodyk.sidekickkeyboard.ime.SidekickImeService
 import com.sudocodyk.sidekickkeyboard.prefs.PreferencesStore
 
@@ -116,8 +117,10 @@ private fun SidekickKeyboardApp(prefsStore: PreferencesStore) {
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var settings by remember { mutableStateOf(prefsStore.loadSettings()) }
-    var personalWords by remember { mutableStateOf(prefsStore.loadPersonalWords().sorted()) }
+    var personalWords by remember { mutableStateOf(prefsStore.loadPersonalWords().sortedBy { it.lowercase() }) }
+    var textShortcuts by remember { mutableStateOf(prefsStore.loadTextShortcuts()) }
     var showPersonalDict by remember { mutableStateOf(false) }
+    var showTextShortcuts by remember { mutableStateOf(false) }
     var isEnabled by remember { mutableStateOf(isSidekickImeEnabled(context)) }
     var isSelected by remember { mutableStateOf(isSidekickImeSelected(context)) }
     var testText by remember { mutableStateOf("") }
@@ -127,7 +130,8 @@ private fun SidekickKeyboardApp(prefsStore: PreferencesStore) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 isEnabled = isSidekickImeEnabled(context)
                 isSelected = isSidekickImeSelected(context)
-                personalWords = prefsStore.loadPersonalWords().sorted()
+                personalWords = prefsStore.loadPersonalWords().sortedBy { it.lowercase() }
+                textShortcuts = prefsStore.loadTextShortcuts()
                 settings = prefsStore.loadSettings()
             }
         }
@@ -160,12 +164,24 @@ private fun SidekickKeyboardApp(prefsStore: PreferencesStore) {
                     colors = colors,
                     words = personalWords,
                     onAdd = { word ->
-                        personalWords = prefsStore.addPersonalWord(word).sorted()
+                        personalWords = prefsStore.addPersonalWord(word).sortedBy { it.lowercase() }
                     },
                     onRemove = { word ->
-                        personalWords = prefsStore.removePersonalWord(word).sorted()
+                        personalWords = prefsStore.removePersonalWord(word).sortedBy { it.lowercase() }
                     },
                     onBack = { showPersonalDict = false },
+                )
+            } else if (showTextShortcuts) {
+                TextShortcutsScreen(
+                    colors = colors,
+                    shortcuts = textShortcuts,
+                    onAdd = { trigger, expansion ->
+                        textShortcuts = prefsStore.addTextShortcut(trigger, expansion)
+                    },
+                    onRemove = { trigger ->
+                        textShortcuts = prefsStore.removeTextShortcut(trigger)
+                    },
+                    onBack = { showTextShortcuts = false },
                 )
             } else {
                 Column(
@@ -417,7 +433,46 @@ private fun SidekickKeyboardApp(prefsStore: PreferencesStore) {
                                     color = colors.textPrimary,
                                 )
                                 Text(
-                                    text = "${personalWords.size} learned words · Backspace undo adds words automatically",
+                                    text = "${personalWords.size} learned words · 3x typed or Backspace undo adds words",
+                                    fontSize = 12.sp,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                            Text(
+                                text = "Manage ›",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.accent,
+                            )
+                        }
+                    }
+
+                    // Text Shortcuts Card
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.cardBg),
+                        border = BorderStroke(1.dp, colors.cardBorder),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showTextShortcuts = true },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Text Shortcuts",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
+                                )
+                                val preview = textShortcuts.firstOrNull()?.let { "${it.trigger} → ${it.expansion}" } ?: "Add custom expansions"
+                                Text(
+                                    text = "${textShortcuts.size} shortcuts · $preview",
                                     fontSize = 12.sp,
                                     color = colors.textSecondary,
                                 )
@@ -646,6 +701,149 @@ private fun PersonalDictionaryScreen(
                         ) {
                             Text(word, color = colors.textPrimary, fontSize = 15.sp)
                             TextButton(onClick = { onRemove(word) }) {
+                                Text("Remove", color = Color(0xFFFF7A7A), fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TextShortcutsScreen(
+    colors: UiColors,
+    shortcuts: List<TextShortcut>,
+    onAdd: (String, String) -> Unit,
+    onRemove: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    var triggerInput by remember { mutableStateOf("") }
+    var expansionInput by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onBack,
+                border = BorderStroke(1.dp, colors.accent),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.accent),
+            ) {
+                Text("← Back")
+            }
+            Text(
+                text = "Text Shortcuts",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = colors.accent,
+            )
+        }
+
+        Text(
+            text = "Type a shortcut and press Space to expand it. Press Backspace right after to undo.",
+            fontSize = 13.sp,
+            color = colors.textSecondary,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = triggerInput,
+                onValueChange = { triggerInput = it },
+                placeholder = { Text("omw", color = colors.textSecondary) },
+                singleLine = true,
+                modifier = Modifier.weight(0.38f),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = colors.textPrimary,
+                    unfocusedTextColor = colors.textPrimary,
+                    focusedBorderColor = colors.accent,
+                    unfocusedBorderColor = colors.cardBorder,
+                ),
+            )
+            OutlinedTextField(
+                value = expansionInput,
+                onValueChange = { expansionInput = it },
+                placeholder = { Text("On my way!", color = colors.textSecondary) },
+                singleLine = true,
+                modifier = Modifier.weight(0.62f),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = colors.textPrimary,
+                    unfocusedTextColor = colors.textPrimary,
+                    focusedBorderColor = colors.accent,
+                    unfocusedBorderColor = colors.cardBorder,
+                ),
+            )
+        }
+
+        Button(
+            onClick = {
+                val trig = triggerInput.trim()
+                val exp = expansionInput.trim()
+                if (trig.isNotEmpty() && exp.isNotEmpty()) {
+                    onAdd(trig, exp)
+                    triggerInput = ""
+                    expansionInput = ""
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.accent,
+                contentColor = colors.onAccent,
+            ),
+        ) {
+            Text("Add Shortcut", fontWeight = FontWeight.Bold)
+        }
+
+        if (shortcuts.isEmpty()) {
+            Text(
+                text = "No shortcuts yet. Add one above (e.g. omw → On my way!).",
+                fontSize = 13.sp,
+                color = colors.textSecondary,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(shortcuts, key = { it.trigger }) { shortcut ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.cardBg),
+                        border = BorderStroke(1.dp, colors.cardBorder),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = shortcut.trigger,
+                                    color = colors.accent,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = shortcut.expansion,
+                                    color = colors.textPrimary,
+                                    fontSize = 14.sp,
+                                )
+                            }
+                            TextButton(onClick = { onRemove(shortcut.trigger) }) {
                                 Text("Remove", color = Color(0xFFFF7A7A), fontSize = 13.sp)
                             }
                         }

@@ -15,7 +15,10 @@ import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcut
 import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcutHandler
 import com.sudocodyk.sidekickkeyboard.engine.InputTypeGuard
 import com.sudocodyk.sidekickkeyboard.engine.NumericFieldDetector
+import com.sudocodyk.sidekickkeyboard.engine.BigramPredictor
+import com.sudocodyk.sidekickkeyboard.engine.PersonalDictionary
 import com.sudocodyk.sidekickkeyboard.engine.SpellEngine
+import com.sudocodyk.sidekickkeyboard.engine.TextShortcutStore
 import com.sudocodyk.sidekickkeyboard.engine.TextPort
 import com.sudocodyk.sidekickkeyboard.engine.TypingSessionController
 import com.sudocodyk.sidekickkeyboard.prefs.PreferencesStore
@@ -27,6 +30,9 @@ class SidekickImeService : InputMethodService() {
 
     private lateinit var prefsStore: PreferencesStore
     private lateinit var spellEngine: SpellEngine
+    private lateinit var bigramPredictor: BigramPredictor
+    private lateinit var personalDictionary: PersonalDictionary
+    private lateinit var textShortcutStore: TextShortcutStore
     private lateinit var controller: TypingSessionController
     private var barView: SidekickBarView? = null
     private val clipboardHistory = ClipboardHistoryStore()
@@ -51,6 +57,16 @@ class SidekickImeService : InputMethodService() {
         spellEngine = assets.open("en_words.tsv").use { stream ->
             SpellEngine.loadFromStream(stream, personalWords)
         }
+        bigramPredictor = try {
+            assets.open("en_bigrams.tsv").use { stream ->
+                BigramPredictor.loadFromStream(stream)
+            }
+        } catch (_: Exception) {
+            BigramPredictor.empty()
+        }
+        val (autoCounts, autoCasing) = prefsStore.loadAutoLearnState()
+        personalDictionary = PersonalDictionary(autoCounts, autoCasing)
+        textShortcutStore = TextShortcutStore(prefsStore.loadTextShortcuts())
         controller = TypingSessionController(
             spellEngine = spellEngine,
             onLearnPersonalWord = { learned ->
@@ -58,6 +74,15 @@ class SidekickImeService : InputMethodService() {
             },
             onSuggestionsChanged = { result ->
                 barView?.setSuggestions(result)
+            },
+            bigramPredictor = bigramPredictor,
+            personalDictionary = personalDictionary,
+            textShortcutStore = textShortcutStore,
+            onAutoLearnStateChanged = {
+                prefsStore.saveAutoLearnState(
+                    personalDictionary.snapshotCounts(),
+                    personalDictionary.snapshotCasing(),
+                )
             },
         )
         controller.settings = prefsStore.loadSettings()
@@ -380,6 +405,7 @@ class SidekickImeService : InputMethodService() {
         val settings = prefsStore.loadSettings()
         controller.settings = settings
         spellEngine.setPersonalWords(prefsStore.loadPersonalWords())
+        textShortcutStore.replaceAll(prefsStore.loadTextShortcuts())
         barView?.applyTheme(settings.theme)
     }
 

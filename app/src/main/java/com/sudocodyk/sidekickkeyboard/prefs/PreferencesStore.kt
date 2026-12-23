@@ -2,9 +2,12 @@ package com.sudocodyk.sidekickkeyboard.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.sudocodyk.sidekickkeyboard.engine.KeyboardSettings
 import com.sudocodyk.sidekickkeyboard.engine.EmojiCatalog
+import com.sudocodyk.sidekickkeyboard.engine.KeyboardSettings
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardTheme
+import com.sudocodyk.sidekickkeyboard.engine.PersonalDictionary
+import com.sudocodyk.sidekickkeyboard.engine.TextShortcut
+import com.sudocodyk.sidekickkeyboard.engine.TextShortcutStore
 
 class PreferencesStore(context: Context) {
     private val prefs: SharedPreferences =
@@ -32,17 +35,61 @@ class PreferencesStore(context: Context) {
         prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet())?.toSet() ?: emptySet()
 
     fun addPersonalWord(word: String): Set<String> {
-        val clean = word.trim().lowercase()
+        val clean = word.trim()
         if (clean.isEmpty()) return loadPersonalWords()
-        val updated = loadPersonalWords().toMutableSet().apply { add(clean) }
+        val updated = loadPersonalWords()
+            .filterNot { it.equals(clean, ignoreCase = true) }
+            .toMutableSet()
+            .apply { add(clean) }
         prefs.edit().putStringSet(KEY_PERSONAL_WORDS, updated).apply()
         return updated
     }
 
     fun removePersonalWord(word: String): Set<String> {
-        val clean = word.trim().lowercase()
-        val updated = loadPersonalWords().toMutableSet().apply { remove(clean) }
+        val clean = word.trim()
+        val updated = loadPersonalWords()
+            .filterNot { it.equals(clean, ignoreCase = true) }
+            .toSet()
         prefs.edit().putStringSet(KEY_PERSONAL_WORDS, updated).apply()
+        return updated
+    }
+
+    fun loadAutoLearnState(): Pair<Map<String, Int>, Map<String, String>> =
+        PersonalDictionary.decodeState(prefs.getString(KEY_AUTO_LEARN_STATE, null))
+
+    fun saveAutoLearnState(counts: Map<String, Int>, casing: Map<String, String>) {
+        prefs.edit()
+            .putString(KEY_AUTO_LEARN_STATE, PersonalDictionary.encodeState(counts, casing))
+            .apply()
+    }
+
+    fun loadTextShortcuts(): List<TextShortcut> {
+        if (!prefs.getBoolean(KEY_SHORTCUTS_SEEDED, false)) {
+            val defaults = TextShortcutStore.defaultShortcuts()
+            saveTextShortcuts(defaults)
+            return defaults
+        }
+        return TextShortcutStore.decodeList(prefs.getString(KEY_TEXT_SHORTCUTS, null))
+    }
+
+    fun saveTextShortcuts(shortcuts: List<TextShortcut>) {
+        prefs.edit()
+            .putBoolean(KEY_SHORTCUTS_SEEDED, true)
+            .putString(KEY_TEXT_SHORTCUTS, TextShortcutStore.encodeList(shortcuts))
+            .apply()
+    }
+
+    fun addTextShortcut(trigger: String, expansion: String): List<TextShortcut> {
+        val store = TextShortcutStore(loadTextShortcuts())
+        val updated = store.addOrUpdate(trigger, expansion)
+        saveTextShortcuts(updated)
+        return updated
+    }
+
+    fun removeTextShortcut(trigger: String): List<TextShortcut> {
+        val store = TextShortcutStore(loadTextShortcuts())
+        val updated = store.remove(trigger)
+        saveTextShortcuts(updated)
         return updated
     }
 
@@ -71,6 +118,9 @@ class PreferencesStore(context: Context) {
         private const val KEY_SMART_CONTRACTIONS = "smart_contractions"
         private const val KEY_THEME = "keyboard_theme"
         private const val KEY_PERSONAL_WORDS = "personal_words"
+        private const val KEY_AUTO_LEARN_STATE = "auto_learn_state"
+        private const val KEY_TEXT_SHORTCUTS = "text_shortcuts"
+        private const val KEY_SHORTCUTS_SEEDED = "text_shortcuts_seeded"
         private const val KEY_RECENT_EMOJIS = "recent_emojis"
     }
 }

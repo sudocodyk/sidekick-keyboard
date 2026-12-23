@@ -11,6 +11,7 @@ data class SuggestionResult(
     val primary: String,
     val willAutocorrect: Boolean,
     val pills: List<SuggestionPill>,
+    val isNextWordPrediction: Boolean = false,
 )
 
 data class SuggestionPill(
@@ -21,20 +22,19 @@ data class SuggestionPill(
 )
 
 /**
- * Dictionary + autocorrect engine.
+ * Dictionary + autocorrect engine (v1.1.0).
  *
- * Autocorrect-on-Space policy (v1.0.2):
- *  1. Words the user accepted (personal dictionary / undo of an autocorrect) are never changed.
+ * Autocorrect-on-Space policy:
+ *  1. Words the user accepted (personal dictionary / undo / 3x auto-learned) are never changed.
  *  2. Unambiguous contractions (im -> I'm, dont -> don't, i -> I, ...) are applied.
- *  3. Any known dictionary word or built-in everyday/texting/Disney whitelist word is never changed.
- *  4. Words with digits, words with capitals anywhere but the first letter (NASA, iPhone, McD),
- *     stretched/expressive spellings whose collapsed form is known (soooo, hahaha, ohh, nooo),
- *     and every other 1-2 letter word are never changed.
- *  5. Unknown 3-4 letter words: only a single edit (transposition, adjacent-key substitution,
- *     missing/extra/duplicate letter) to a common English word, with a clear margin.
- *  6. Unknown 5+ letter words: up to two edits to a common English word, ranked by QWERTY-weighted
- *     distance and frequency, with a clear margin over the runner-up.
- * Suggestions may still appear on the bar even when nothing is auto-committed.
+ *  3. Explicit common misspellings & run-together phrase splits (alot -> a lot, inthe -> in the).
+ *  4. Any known dictionary word or built-in everyday/texting/Disney whitelist word is never changed.
+ *  5. Plurals of known words (epcots, todays, disneys, mickeys, moms) are never chopped; the
+ *     apostrophe possessive (Epcot's, today's, Mom's) is offered on the suggestion bar.
+ *  6. Bounced physical keys (thhe -> the, annd -> and, pllanning -> planning, sittiing -> sitting)
+ *     are fixed, while genuine expressive stretches (soooo, nooo, yaaay, heyy, yess) stay as typed.
+ *  7. Unknown 3-4 letter words: single edit to a common word with clear margin.
+ *  8. Unknown 5+ letter words: up to two edits to a common word, else conservative 2-word split.
  */
 class SpellEngine(
     entries: List<Pair<String, Long>>,
@@ -54,7 +54,6 @@ class SpellEngine(
         freqs = LongArray(size) { sorted[it].second }
         wordToIndex = HashMap(size * 2)
 
-        // "Common" = among the most frequent words (rank-based), so obscure words are never auto-committed.
         commonRankCutoff = minOf(size, COMMON_RANK_LIMIT)
 
         val tempDeletes = HashMap<String, MutableList<Int>>(size * 5)
@@ -129,6 +128,8 @@ class SpellEngine(
         rawWord: String,
         autocorrectEnabled: Boolean = true,
         smartContractionsEnabled: Boolean = true,
+        previousWord: String? = null,
+        bigramPredictor: BigramPredictor? = null,
     ): SuggestionResult {
         if (rawWord.isBlank()) {
             return SuggestionResult(rawWord, rawWord, false, emptyList())
@@ -170,9 +171,9 @@ class SpellEngine(
             return buildPillsForValid(rawWord, emptyList())
         }
 
-        // Explicit common misspellings (only for words that are not themselves valid words).
-        val override = COMMON_MISSPELLINGS[lower]
-        if (override != null && !isDictionaryOrWhitelist(lower)) {
+        // 3a. Explicit common misspellings & run-together phrase splits (for non-valid words).
+        val override = COMMON_MISSPELLINGS[lower] ?: PHRASE_SPLITS[lower]
+        if (override != null && !EVERYDAY_WHITELIST.contains(lower)) {
             val cased = applyCasing(rawWord, override)
             val extra = findCandidates(lower, limit = 2)
                 .filterNot { it.equals(override, true) || it.equals(lower, true) }
@@ -180,17 +181,37 @@ class SpellEngine(
             return buildPills(rawWord, cased, autocorrectEnabled, extra)
         }
 
+        // 3b. Ambiguous contractions (ill -> I'll, its -> it's, ...), with contextual ranking.
         val ambiguous = AMBIGUOUS_CONTRACTIONS[lower]
         if (ambiguous != null) {
-            val alts = mutableListOf(applyCasing(rawWord, ambiguous))
-            findPrefixCompletions(lower, limit = 1).forEach { alts.add(applyCasing(rawWord, it)) }
+            val contextual = bigramPredictor?.contextualPreference(previousWord, lower)
+            val alts = mutableListOf<String>()
+            if (contextual != null) {
+                alts.add(applyCasing(rawWord, contextual))
+            }
+            val casedAmb = applyCasing(rawWord, ambiguous)
+            if (alts.none { it.equals(casedAmb, true) }) {
+                alts.add(casedAmb)
+            }
+            findPrefixCompletions(lower, limit = 1).forEach { c ->
+                val cased = applyCasing(rawWord, c)
+                if (alts.size < 2 && alts.none { it.equals(cased, true) }) alts.add(cased)
+            }
             return buildPillsForValid(rawWord, alts)
         }
 
-        // 3. Known valid words are never auto-replaced.
+        // 4. Known valid words are never auto-replaced (contextual pair alternative shown on bar).
         if (isDictionaryOrWhitelist(lower)) {
-            val completions = findPrefixCompletions(lower, limit = 2).map { applyCasing(rawWord, it) }
-            return buildPillsForValid(rawWord, completions)
+            val contextual = bigramPredictor?.contextualPreference(previousWord, lower)
+            val alts = mutableListOf<String>()
+            if (contextual != null) {
+                alts.add(applyCasing(rawWord, contextual))
+            }
+            findPrefixCompletions(lower, limit = 2).forEach { c ->
+                val cased = applyCasing(rawWord, c)
+                if (alts.size < 2 && alts.none { it.equals(cased, true) }) alts.add(cased)
+            }
+            return buildPillsForValid(rawWord, alts)
         }
 
         if (!lower.all { it in 'a'..'z' || it == '\'' }) {
@@ -198,7 +219,11 @@ class SpellEngine(
         }
 
         if ('\'' in lower) {
-            if (lower.endsWith("'s") && lower.length > 3 && wordToIndex.containsKey(lower.dropLast(2))) {
+            val contextual = bigramPredictor?.contextualPreference(previousWord, lower)
+            if (lower == "it's" && contextual != null) {
+                return buildPillsForValid(rawWord, listOf(applyCasing(rawWord, contextual)))
+            }
+            if (lower.endsWith("'s") && lower.length > 3 && isKnownWord(lower.dropLast(2))) {
                 return buildPillsForValid(rawWord, emptyList())
             }
             val stripped = lower.replace("'", "")
@@ -210,18 +235,26 @@ class SpellEngine(
             return buildPillsForValid(rawWord, emptyList())
         }
 
-        // 4a. Stretched / expressive spellings: if collapsing repeated letters gives a known word
-        // (soooo -> soo -> so, hahaha, ohhh -> oh, yesss -> yes, nooo -> no), keep it as typed.
-        if (hasRepeatedRun(lower)) {
+        // 5. Plural & possessive protection: if word ends in 's' (not 'ss', len >= 4) and
+        // word.dropLast(1) is a known word (epcots, todays, disneys, mickeys, moms, dans),
+        // NEVER chop the 's'; offer the possessive (Epcot's, today's, Mom's) on the bar.
+        if (lower.endsWith("s") && lower.length >= 4 && !lower.endsWith("ss")) {
+            val stem = lower.dropLast(1)
+            if (isKnownWord(stem)) {
+                val possessive = rawWord.dropLast(1) + "'s"
+                return buildPillsForValid(rawWord, listOf(possessive))
+            }
+        }
+
+        // 6. Bounced physical keys & stretched/expressive spellings.
+        if (lower.length > 2 && hasRepeatedRun(lower)) {
             val stretched = stretchedBase(lower)
             if (stretched != null) {
                 val (base, expressive) = stretched
                 if (expressive || !autocorrectEnabled) {
-                    // soooo, nooo, yesss, hahaha: keep exactly as typed; offer the base on the bar.
                     val extra = if (base != lower) listOf(applyCasing(rawWord, base)) else emptyList()
                     return buildPillsForValid(rawWord, extra)
                 }
-                // helllo -> hello, goood -> good: a clean collapse of a duplicated letter.
                 val cased = applyCasing(rawWord, base)
                 return buildPills(rawWord, cased, cased != rawWord, emptyList())
             }
@@ -229,86 +262,157 @@ class SpellEngine(
 
         val scored = scoredCandidates(lower)
 
-        // 4b. 1-2 letter words are never hijacked on Space; suggestions may still show.
+        // 7. 1-2 letter words are never hijacked on Space; suggestions may still show.
         if (lower.length <= 2) {
             val alts = scored.take(2).map { applyCasing(rawWord, it.word) }
             return buildPillsForValid(rawWord, alts)
         }
 
+        if (scored.isNotEmpty()) {
+            var best = scored.first()
+            if (best.edits == 1 && !isAdjacentTransposition(lower, best.word)) {
+                val transposed = scored.firstOrNull {
+                    it.edits == 1 && isAdjacentTransposition(lower, it.word) && isCommonWord(it.word) &&
+                        it.score - best.score <= TRANSPOSITION_PREFERENCE
+                }
+                if (transposed != null) best = transposed
+            }
+            val others = scored.filter { it !== best }
+            val runnerUp = others.firstOrNull()
+            val bestFreq = frequencyOf(best.word)
+            val clearMargin = runnerUp == null ||
+                runnerUp.score - best.score >= MARGIN ||
+                (best.score < runnerUp.score && bestFreq >= FREQUENCY_DOMINANCE * frequencyOf(runnerUp.word).coerceAtLeast(1L)) ||
+                (best.edits == 1 && isAdjacentTransposition(lower, best.word) &&
+                    others.none { it.score - best.score < MARGIN && it.edits == 1 && isAdjacentTransposition(lower, it.word) })
+
+            val eligible = best.word.length >= 3 && if (lower.length <= 4) {
+                best.edits == 1 &&
+                    isSinglePlausibleTypo(lower, best.word) &&
+                    isCommonWord(best.word) &&
+                    clearMargin
+            } else {
+                best.edits in 1..2 &&
+                    best.weighted <= (if (best.edits == 1) 1.05 else 1.6) &&
+                    (best.edits == 1 || abs(best.word.length - lower.length) <= 1) &&
+                    isCommonWord(best.word) &&
+                    clearMargin
+            }
+
+            if (eligible) {
+                val casedTop = applyCasing(rawWord, best.word)
+                val shouldAutocorrect = autocorrectEnabled && casedTop != rawWord
+                val rest = scored.drop(1).take(2).map { applyCasing(rawWord, it.word) }
+                return buildPills(rawWord, casedTop, shouldAutocorrect, rest)
+            }
+        }
+
+        // 8. Conservative general two-word split fallback for unknown words >= 6 chars
+        // when no eligible single-word typo correction matched.
+        if (lower.length >= 6) {
+            val split = findTwoWordSplit(lower)
+            if (split != null) {
+                val cased = applyCasing(rawWord, split)
+                val rest = scored.take(2).map { applyCasing(rawWord, it.word) }
+                return buildPills(rawWord, cased, autocorrectEnabled, rest)
+            }
+        }
+
         if (scored.isEmpty()) {
             return buildPillsForValid(rawWord, emptyList())
         }
-
-        var best = scored.first()
-        // Swapped adjacent letters are a very specific slip: prefer a common transposition
-        // candidate (peice -> piece, wnat -> want) over a more frequent substitution (price, what).
-        if (best.edits == 1 && !isAdjacentTransposition(lower, best.word)) {
-            val transposed = scored.firstOrNull {
-                it.edits == 1 && isAdjacentTransposition(lower, it.word) && isCommonWord(it.word) &&
-                    it.score - best.score <= TRANSPOSITION_PREFERENCE
-            }
-            if (transposed != null) best = transposed
-        }
-        val others = scored.filter { it !== best }
-        val runnerUp = others.firstOrNull()
-        val bestFreq = frequencyOf(best.word)
-        // Clear winner: a real score gap; OR the best word is far more common than the runner-up
-        // (helo -> help over hell, nad -> and over had); OR the best is a swapped-letter fix and no
-        // other plausible single typo is close behind.
-        val clearMargin = runnerUp == null ||
-            runnerUp.score - best.score >= MARGIN ||
-            (best.score < runnerUp.score && bestFreq >= FREQUENCY_DOMINANCE * frequencyOf(runnerUp.word).coerceAtLeast(1L)) ||
-            (best.edits == 1 && isAdjacentTransposition(lower, best.word) &&
-                others.none { it.score - best.score < MARGIN && it.edits == 1 && isAdjacentTransposition(lower, it.word) })
-
-        val eligible = best.word.length >= 3 && if (lower.length <= 4) {
-            best.edits == 1 &&
-                isSinglePlausibleTypo(lower, best.word) &&
-                isCommonWord(best.word) &&
-                clearMargin
-        } else {
-            best.edits in 1..2 &&
-                best.weighted <= (if (best.edits == 1) 1.05 else 1.6) &&
-                // Two-edit fixes must not chop the word down (fxeoo -> foo).
-                (best.edits == 1 || abs(best.word.length - lower.length) <= 1) &&
-                isCommonWord(best.word) &&
-                clearMargin
-        }
-
-        val casedTop = applyCasing(rawWord, best.word)
-        val shouldAutocorrect = autocorrectEnabled && eligible && casedTop != rawWord
+        val casedTop = applyCasing(rawWord, scored.first().word)
         val rest = scored.drop(1).take(2).map { applyCasing(rawWord, it.word) }
-        return buildPills(rawWord, casedTop, shouldAutocorrect, rest)
+        return buildPills(rawWord, casedTop, false, rest)
     }
 
     private fun hasRepeatedRun(lower: String): Boolean =
         lower.indices.any { i -> i > 0 && lower[i] == lower[i - 1] }
 
     /**
-     * If collapsing repeated letters turns [lower] into a known word, returns that base word plus
-     * whether the spelling is expressive (should be kept as typed). Expressive: a run of 4+ letters,
-     * a short base (<= 3 letters, e.g. so, no, yes, oh), or a whitelist interjection/slang word.
-     * Returns null when no collapsed form is a known word.
+     * Resolves bounced physical keys and stretched/expressive spellings.
+     * - Tests single-run reductions (so pllanning -> planning, sittiing -> sitting, mmatter -> matter)
+     *   as well as run collapses to 2 (happpy -> happy, betttter -> better) and 1 (thhe -> the).
+     * - Marks genuine expressive stretches (soooo, nooo, yaaay, ohhh, heyy, yess, ahhh, ummm)
+     *   as expressive=true so they stay as typed, while bounced keys on short words
+     *   (thhe, annd, wwas, ffun, ggot) are corrected.
      */
     private fun stretchedBase(lower: String): Pair<String, Boolean>? {
+        val runs = ArrayList<Pair<Int, Int>>()
+        var i = 0
+        while (i < lower.length) {
+            var j = i + 1
+            while (j < lower.length && lower[j] == lower[i]) j++
+            val len = j - i
+            if (len >= 2) runs.add(i to len)
+            i = j
+        }
+        if (runs.isEmpty()) return null
+
+        // Collect valid single-run reductions and max-2 collapse, picking highest frequency.
+        val candidates = LinkedHashSet<String>()
         val c2 = collapseRuns(lower, 2)
-        val c1 = collapseRuns(lower, 1)
-        val base = when {
-            c2 != lower && isDictionaryOrWhitelist(c2) -> c2
-            c1 != lower && isDictionaryOrWhitelist(c1) -> c1
-            else -> return null
-        }
-        val longRun = run {
-            var runLen = 1
-            var found = false
-            for (i in 1 until lower.length) {
-                runLen = if (lower[i] == lower[i - 1]) runLen + 1 else 1
-                if (runLen >= 4) found = true
+        if (c2 != lower && isDictionaryOrWhitelist(c2)) candidates.add(c2)
+
+        for ((start, len) in runs) {
+            // Reduce this single run by 1 char (handles pllanning -> planning, sittiing -> sitting)
+            val minus1 = lower.removeRange(start, start + 1)
+            if (isDictionaryOrWhitelist(minus1)) candidates.add(minus1)
+            if (len >= 3) {
+                val to2 = lower.removeRange(start, start + (len - 2))
+                if (isDictionaryOrWhitelist(to2)) candidates.add(to2)
+                val to1 = lower.removeRange(start, start + (len - 1))
+                if (isDictionaryOrWhitelist(to1)) candidates.add(to1)
             }
-            found
         }
-        val expressive = longRun || base.length <= 3 || EVERYDAY_WHITELIST.contains(base)
+
+        val bestDirect = candidates.maxByOrNull { frequencyOf(it) }
+        val base = bestDirect ?: run {
+            val c1 = collapseRuns(lower, 1)
+            if (c1 != lower && isDictionaryOrWhitelist(c1)) c1 else return null
+        }
+
+        val maxRun = runs.maxOf { it.second }
+        val hasVowelOrTrailingStretch = runs.any { (start, len) ->
+            val ch = lower[start]
+            ch in "aeiouy" || start + len == lower.length
+        }
+        val expressive = when {
+            base in EXPRESSIVE_BASES || collapseRuns(base, 1) in EXPRESSIVE_BASES ->
+                maxRun >= 3 || (maxRun == 2 && hasVowelOrTrailingStretch)
+            maxRun >= 4 ->
+                runs.any { (start, len) ->
+                    len >= 4 && (lower[start] in "aeiouy" || start + len == lower.length)
+                }
+            else -> false
+        }
         return base to expressive
+    }
+
+    /**
+     * Conservative general two-word split for unknown words of length >= 6 where BOTH halves
+     * are high-frequency known English words.
+     */
+    private fun findTwoWordSplit(lower: String): String? {
+        if (lower.length < 6) return null
+        var bestSplit: String? = null
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (i in 2..(lower.length - 2)) {
+            val left = lower.substring(0, i)
+            val right = lower.substring(i)
+            val leftIdx = wordToIndex[left] ?: continue
+            val rightIdx = wordToIndex[right] ?: continue
+            val leftLimit = if (left.length == 2) SPLIT_RANK_2CHAR else SPLIT_RANK_3PLUS
+            val rightLimit = if (right.length == 2) SPLIT_RANK_2CHAR else SPLIT_RANK_3PLUS
+            if (leftIdx >= leftLimit || rightIdx >= rightLimit) continue
+            val score = ln(freqs[leftIdx].coerceAtLeast(1L).toDouble()) +
+                ln(freqs[rightIdx].coerceAtLeast(1L).toDouble())
+            if (score > bestScore) {
+                bestScore = score
+                bestSplit = "$left $right"
+            }
+        }
+        return bestSplit
     }
 
     private fun buildPillsForValid(rawWord: String, extras: List<String>): SuggestionResult {
@@ -382,8 +486,6 @@ class SpellEngine(
             }
         }
 
-        // Two-edit lookup for words of 5+ letters (one-edit lookup for shorter words is enough
-        // for suggestions, and short words never auto-commit on two edits anyway).
         if (query.length >= 4) {
             for (d1 in deletes1) {
                 for (j in d1.indices) {
@@ -436,12 +538,13 @@ class SpellEngine(
 
     companion object {
         private const val COMMON_RANK_LIMIT = 20000
+        private const val SPLIT_RANK_2CHAR = 500
+        private const val SPLIT_RANK_3PLUS = 3000
         private const val WHITELIST_FREQ = 15_000_000L
         private const val MARGIN = 0.30
         private const val FREQUENCY_DOMINANCE = 5L
         private const val TRANSPOSITION_PREFERENCE = 0.45
 
-        /** True when [cand] is [typed] with exactly one pair of adjacent letters swapped. */
         fun isAdjacentTransposition(typed: String, cand: String): Boolean {
             if (typed.length != cand.length || typed == cand) return false
             val diffs = typed.indices.filter { typed[it] != cand[it] }
@@ -482,7 +585,6 @@ class SpellEngine(
             return candidate
         }
 
-        /** Collapses runs of the same letter to at most [maxRun] letters. */
         fun collapseRuns(s: String, maxRun: Int): String {
             val sb = StringBuilder(s.length)
             var run = 0
@@ -493,7 +595,6 @@ class SpellEngine(
             return sb.toString()
         }
 
-        /** Optimal-string-alignment Damerau-Levenshtein edit count (transposition counts as one edit). */
         fun damerauLevenshtein(a: String, b: String): Int {
             val m = a.length
             val n = b.length
@@ -515,11 +616,6 @@ class SpellEngine(
             return dp[m][n]
         }
 
-        /**
-         * True when [cand] differs from [typed] by exactly one plausible typing slip:
-         * an adjacent transposition, an adjacent-key substitution, a missing letter,
-         * or an extra/duplicate letter.
-         */
         fun isSinglePlausibleTypo(typed: String, cand: String): Boolean {
             if (typed == cand) return false
             if (typed.length == cand.length) {
@@ -542,6 +638,14 @@ class SpellEngine(
             }
             return false
         }
+
+        private val EXPRESSIVE_BASES: Set<String> = setOf(
+            "so", "no", "yes", "oh", "hey", "hi", "yo", "ah", "um", "uh", "aw", "ow", "ew",
+            "hm", "mm", "ok", "yay", "bye", "wow", "whoa", "woah", "lol", "haha", "bro",
+            "bruh", "sis", "pls", "plz", "ya", "yea", "yeah", "nah", "ugh", "oof", "hmm",
+            "aww", "ooh", "boo", "woo", "shh", "grr", "mwah", "hee", "heh", "meh", "why",
+            "way", "rawr", "wah",
+        )
 
         val HIGH_CONFIDENCE_CONTRACTIONS: Map<String, String> = mapOf(
             "i" to "I",
@@ -593,10 +697,6 @@ class SpellEngine(
             "wed" to "we'd",
         )
 
-        /**
-         * Everyday texting words, interjections, slang, Disney terms and names that must never be
-         * auto-replaced, even if a dictionary build happens to omit them.
-         */
         val EVERYDAY_WHITELIST: Set<String> = setOf(
             "oh", "ok", "okay", "hi", "hey", "yo", "ha", "haha", "hahaha", "hahahaha", "ah", "ahh",
             "eh", "um", "umm", "uh", "uhh", "ya", "yea", "yeah", "yep", "yup", "nah", "nope", "oof",
@@ -608,8 +708,13 @@ class SpellEngine(
             "gonna", "wanna", "gotta", "kinda", "sorta", "dunno", "yall", "probs", "prob", "def",
             "wdw", "epcot", "disney", "mickey", "minnie", "goofy", "donald", "daisy", "pluto",
             "skyliner", "monorail", "titan", "sidekick", "bluebubbles", "gcam", "cody", "dan",
+            "spotify", "orlando", "mom", "dad",
+            // v1.1.0 casual/texting words
+            "prolly", "tryna", "shoulda", "coulda", "woulda", "mighta", "musta", "yknow", "gnight",
+            "hbu", "highkey", "nocap", "bcuz", "thnx", "imessage", "sus", "bestie", "omfg", "wtf",
+            "razr", "cmon", "becuz", "fuck", "fucked", "fucking", "shit", "damn",
             // other very common short texting / everyday words
-            "ur", "u", "k", "kk", "aw", "ow", "ew", "hm", "mm", "mmm", "yup", "hehe", "ikr", "ily",
+            "ur", "u", "k", "kk", "aw", "ow", "ew", "hm", "mm", "mmm", "hehe", "ikr", "ily",
             "ttyl", "nvm", "jk", "ofc", "tv", "ad", "bf", "gf", "bff", "sup", "wassup", "gotcha",
             "aight", "yikes", "oops", "duh", "huh", "phew", "shh", "psst", "xoxo", "bye", "byee",
             "heh", "eww", "yum", "yuck", "bro", "sis", "wah", "woo", "yayy", "argh", "grr", "mwah",
@@ -624,6 +729,7 @@ class SpellEngine(
             "definetly" to "definitely",
             "recieve" to "receive",
             "seperate" to "separate",
+            "seperete" to "separate",
             "becuase" to "because",
             "thier" to "their",
             "tommorow" to "tomorrow",
@@ -642,6 +748,7 @@ class SpellEngine(
             "necesary" to "necessary",
             "buisness" to "business",
             "calender" to "calendar",
+            "calander" to "calendar",
             "collegue" to "colleague",
             "commitee" to "committee",
             "existance" to "existence",
@@ -665,6 +772,44 @@ class SpellEngine(
             "waht" to "what",
             "taht" to "that",
             "jsut" to "just",
+            // v1.1.0 misspelling fixes
+            "alot" to "a lot",
+            "fourty" to "forty",
+            "realy" to "really",
+            "inspite" to "in spite",
+            "embarass" to "embarrass",
+            "nieghbor" to "neighbor",
+            "withold" to "withhold",
+            "publically" to "publicly",
+            "supercede" to "supersede",
+            "shouldof" to "should have",
+            "couldof" to "could have",
+            "wouldof" to "would have",
+        )
+
+        val PHRASE_SPLITS: Map<String, String> = mapOf(
+            "inthe" to "in the",
+            "thankyou" to "thank you",
+            "onmyway" to "on my way",
+            "aswell" to "as well",
+            "atleast" to "at least",
+            "infact" to "in fact",
+            "ofcourse" to "of course",
+            "eachother" to "each other",
+            "infront" to "in front",
+            "everytime" to "every time",
+            "goodmorning" to "good morning",
+            "goodnight" to "good night",
+            "alot" to "a lot",
+            "dontknow" to "don't know",
+            "letmeknow" to "let me know",
+            "haveagood" to "have a good",
+            "seeyou" to "see you",
+            "wantto" to "want to",
+            "goingto" to "going to",
+            "haveto" to "have to",
+            "needto" to "need to",
+            "tryingto" to "trying to",
         )
     }
 }

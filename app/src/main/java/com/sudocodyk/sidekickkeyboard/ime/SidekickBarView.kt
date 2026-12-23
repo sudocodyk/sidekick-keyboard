@@ -262,8 +262,13 @@ class SidekickBarView(
         val suggestions = currentSuggestions
 
         if (suggestions != null && suggestions.pills.isNotEmpty()) {
-            // 3-pill suggestion strip
-            val pills = suggestions.pills.take(3)
+            // When showing next-word predictions after Space, keep a fresh Paste pill accessible.
+            val freshForPred = if (suggestions.isNextWordPrediction) freshPasteClip() else null
+            val maxPills = if (!freshForPred.isNullOrEmpty()) 2 else 3
+            if (!freshForPred.isNullOrEmpty()) {
+                addFreshPastePill(p, freshForPred, weight = 1.4f)
+            }
+            val pills = suggestions.pills.take(maxPills)
             for (pill in pills) {
                 val tv = TextView(context).apply {
                     text = pill.label
@@ -292,46 +297,7 @@ class SidekickBarView(
         // Idle strip: optional quick Paste pill on the left, then , ' ! ? .
         val fresh = freshPasteClip()
         if (!fresh.isNullOrEmpty()) {
-            val pasteGroup = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = roundedRect(p.pillHighlightBg, dp(9).toFloat(), p.pillHighlightStroke, dp(1))
-                layoutParams = LayoutParams(0, dp(34), 2.4f).apply {
-                    marginEnd = dp(5)
-                }
-            }
-            val pasteLabel = TextView(context).apply {
-                text = ClipboardHistoryStore.pastePreviewLabel(fresh)
-                gravity = Gravity.CENTER
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(p.textHighlight)
-                setPadding(dp(8), 0, dp(2), 0)
-                layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
-                setOnClickListener {
-                    onPasteClip(fresh)
-                    onDismissPasteClip()
-                    refreshClipboard()
-                }
-            }
-            val dismiss = TextView(context).apply {
-                text = "×"
-                gravity = Gravity.CENTER
-                contentDescription = "Dismiss paste suggestion"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setTextColor(p.textSecondary)
-                setPadding(dp(4), 0, dp(8), 0)
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT)
-                setOnClickListener {
-                    onDismissPasteClip()
-                    refreshClipboard()
-                }
-            }
-            pasteGroup.addView(pasteLabel)
-            pasteGroup.addView(dismiss)
-            leftContentContainer.addView(pasteGroup)
+            addFreshPastePill(p, fresh, weight = 2.4f)
         }
 
         for (punct in QUICK_PUNCTUATION) {
@@ -349,6 +315,49 @@ class SidekickBarView(
             }
             leftContentContainer.addView(tv)
         }
+    }
+
+    private fun addFreshPastePill(p: Palette, fresh: String, weight: Float) {
+        val pasteGroup = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedRect(p.pillHighlightBg, dp(9).toFloat(), p.pillHighlightStroke, dp(1))
+            layoutParams = LayoutParams(0, dp(34), weight).apply {
+                marginEnd = dp(5)
+            }
+        }
+        val pasteLabel = TextView(context).apply {
+            text = ClipboardHistoryStore.pastePreviewLabel(fresh)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.textHighlight)
+            setPadding(dp(8), 0, dp(2), 0)
+            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener {
+                onPasteClip(fresh)
+                onDismissPasteClip()
+                refreshClipboard()
+            }
+        }
+        val dismiss = TextView(context).apply {
+            text = "×"
+            gravity = Gravity.CENTER
+            contentDescription = "Dismiss paste suggestion"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(p.textSecondary)
+            setPadding(dp(4), 0, dp(8), 0)
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT)
+            setOnClickListener {
+                onDismissPasteClip()
+                refreshClipboard()
+            }
+        }
+        pasteGroup.addView(pasteLabel)
+        pasteGroup.addView(dismiss)
+        leftContentContainer.addView(pasteGroup)
     }
 
     private fun renderDrawer() {
