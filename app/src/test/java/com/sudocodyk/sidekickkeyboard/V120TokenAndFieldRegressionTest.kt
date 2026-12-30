@@ -197,14 +197,16 @@ class V120TokenAndFieldRegressionTest {
     @Test
     fun deferredPunctuationCanBeUndoneOrDeleted() {
         assertEquals("see rhat. ", Editor().type("see rhat. \b").text)
-        assertEquals("see that", Editor().type("see rhat.\b ").text.trimEnd())
-        assertEquals("see rha", Editor().type("see rhat.\b\b").text)
+        // Backspace immediately after the correction undoes it and keeps the period.
+        assertEquals("see rhat.", Editor().type("see rhat.\b").text)
+        assertEquals("see rhat", Editor().type("see rhat.\b\b").text)
+        assertEquals("see that", Editor().type("see that.\b").text)
 
         val e = Editor().type("see rhat.")
         e.move(0)
         // The cursor is elsewhere; do not rewrite the earlier word.
         e.c.onSpace(e)
-        assertEquals(" see rhat.", e.text)
+        assertEquals(" see that.", e.text)
     }
 
     @Test

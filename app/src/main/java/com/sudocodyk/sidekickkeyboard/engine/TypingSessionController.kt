@@ -68,8 +68,18 @@ class TypingSessionController(
         val replacement: String?,
         val isShortcut: Boolean,
         val prevWord: String?,
+        val correction: UndoState? = null,
     ) {
-        val text: String get() = typed + delimiter
+        val originalText: String get() = when (val c = correction) {
+            is UndoState.Autocorrect -> c.originalTyped + delimiter
+            is UndoState.TextShortcut -> c.originalTyped + delimiter
+            else -> typed + delimiter
+        }
+        val text: String get() = when (val c = correction) {
+            is UndoState.Autocorrect -> c.committedWord + delimiter
+            is UndoState.TextShortcut -> c.expansion + delimiter
+            else -> typed + delimiter
+        }
     }
 
     private data class PendingSnap(val punct: Char, val expected: String)
@@ -288,8 +298,7 @@ class TypingSessionController(
         pendingBoundary?.let { p ->
             pendingBoundary = null
             if (rawChar == '\'' || rawChar == '\u2019' || (p.delimiter.length > 1)) {
-                // Closing quotation or an ellipsis ends normal prose.
-                applyPendingCorrection(port, p, "")
+                // Closing quotation or an ellipsis ends normal prose; keep the correction.
             } else {
                 restoreLiteralCase(port, p)
                 trackedStructured = true
@@ -371,7 +380,35 @@ class TypingSessionController(
     }
 
     private fun restoreLiteralCase(port: TextPort, p: PendingBoundary) {
-        restoreLiteralCase(port, p.typed, p.autoCapped, p.delimiter)
+        val canRestoreCase = p.autoCapped && p.typed.isNotEmpty() && inputPolicy.allowAutoCap &&
+            inputPolicy.autoCapMode != InputTypeGuard.AutoCapMode.CHARACTERS
+        if (p.correction == null) {
+            restoreLiteralCase(port, p.typed, p.autoCapped, p.delimiter)
+            return
+        }
+        if (!inputPolicy.allowAutocorrect) return
+        var restored = p.originalText
+        if (canRestoreCase) {
+            // The automatically capitalized word is the current word. For a context fix,
+            // the preceding word comes first and keeps its own capitalization.
+            val start = restored.length - p.delimiter.length - p.typed.length
+            if (start >= 0 && restored.substring(start, start + p.typed.length) == p.typed) {
+                restored = restored.substring(0, start) + p.typed[0].lowercaseChar() + restored.substring(start + 1)
+            }
+        }
+        replaceVerified(port, p.text, restored)
+    }
+
+    /** The correction was already applied when the punctuation was typed. */
+    private fun confirmedBoundaryUndo(port: TextPort, p: PendingBoundary, after: String): UndoState? {
+        val c = p.correction ?: return null
+        if (!inputPolicy.allowAutocorrect || !settings.autocorrectOnSpace) return null
+        if (port.getTextBeforeCursor(p.text.length).toString() != p.text) return null
+        return when (c) {
+            is UndoState.Autocorrect -> c.copy(trailing = p.delimiter + after)
+            is UndoState.TextShortcut -> c.copy(trailing = p.delimiter + after)
+            else -> null
+        }
     }
 
     private fun applyPendingCorrection(port: TextPort, p: PendingBoundary, after: String): UndoState? {
@@ -521,7 +558,7 @@ class TypingSessionController(
         trackLocal(" ")
 
         if (boundary != null || snap != null) {
-            val restoredUndo = boundary?.let { applyPendingCorrection(port, it, " ") }
+            val restoredUndo = boundary?.let { confirmedBoundaryUndo(port, it, " ") }
             applyPendingSnap(port, snap)
             port.commitText(" ")
             undoState = restoredUndo
@@ -668,11 +705,30 @@ class TypingSessionController(
         val boundary = pendingBoundary
         clearPending()
         if (boundary != null && composing.isEmpty()) {
-            // The deferred correction has not happened yet. Remove only the delimiter and
-            // resume tracking the original word if the editor still contains it.
+            // Undo an immediate correction, or remove the delimiter and resume tracking
+            // the original word if the editor still contains it.
             val before = port.getTextBeforeCursor(boundary.text.length).toString()
             if (before != boundary.text) {
                 trackedStructured = false
+                return false
+            }
+            if (boundary.delimiter.length == 1 && boundary.correction != null && inputPolicy.allowAutocorrect) {
+                // Undo the immediate correction, keeping the punctuation, as with other
+                // corrected punctuation. Keep the delimiter in the local tracking buffer too.
+                localText.append(boundary.delimiter.last())
+                if (replaceVerified(port, boundary.text, boundary.originalText)) {
+                    undoState = null
+                    currentSuggestions = null
+                    onSuggestionsChanged(null)
+                    val original = when (val c = boundary.correction) {
+                        is UndoState.Autocorrect -> c.originalTyped
+                        else -> ""
+                    }
+                    if (original.isNotEmpty() && ' ' !in original) {
+                        noteRejection(original, deliberateTap = false)
+                    }
+                    return true
+                }
                 return false
             }
             if (boundary.delimiter.length == 1) {
@@ -826,7 +882,7 @@ class TypingSessionController(
                 return
             }
             if (ch in CLOSING_OR_SENTENCE_PUNCTUATION || ch == '?' || ch.isWhitespace()) {
-                applyPendingCorrection(port, boundary, "")
+                // Keep the correction already applied at the period or colon.
             } else if (ch in TOKEN_SEPARATORS || ch.isLetterOrDigit() || ch == '-' || ch == '?' || ch == '=' || ch == '&' || ch == '%') {
                 restoreLiteralCase(port, boundary)
                 trackedStructured = true
@@ -853,7 +909,7 @@ class TypingSessionController(
                         suggestion.primary
                     } else null
                     val isShortcut = replacement != null && textShortcutStore?.lookup(typed) == replacement
-                    pendingBoundary = PendingBoundary(
+                    val initial = PendingBoundary(
                         typed = typed,
                         autoCapped = autoCapped,
                         delimiter = ch.toString(),
@@ -865,6 +921,9 @@ class TypingSessionController(
                     composingWasAutoCapped = false
                     trackLocal(ch.toString())
                     port.commitText(ch.toString())
+                    // Correct immediately so an app can send the text without another key.
+                    // If the next character continues a link or other token, restore this word.
+                    pendingBoundary = initial.copy(correction = applyPendingCorrection(port, initial, ""))
                     currentSuggestions = null
                     onSuggestionsChanged(null)
                     return
@@ -958,10 +1017,8 @@ class TypingSessionController(
             clearRawState()
             return
         }
-        val boundary = pendingBoundary
         val snap = pendingSnap
         clearPending()
-        if (boundary != null) applyPendingCorrection(port, boundary, "")
         applyPendingSnap(port, snap)
         trackedStructured = false
         trackLocal("\n")
@@ -1032,9 +1089,7 @@ class TypingSessionController(
             port.commitText(text)
             return
         }
-        val boundary = pendingBoundary
         clearPending()
-        if (boundary != null) applyPendingCorrection(port, boundary, "")
         trackedStructured = false
         trackLocal(text)
         undoState = null

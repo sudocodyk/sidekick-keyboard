@@ -99,7 +99,7 @@ class NormalEditTextRegressionTest {
             results[name] = e.text.replace("\n", "\\n")
         }
         scenario("space") { it.type("i want rhat ans those cards. ") }
-        scenario("punctuation") { it.type("see teh, ans csrds. ") }
+        scenario("punctuation") { it.type("see teh, ans csrds.") }
         scenario("middle of field") {
             it.sb.append(" before after"); it.cursor = 7; it.lastCursor = 7
             it.type("teh ")
@@ -129,8 +129,6 @@ class NormalEditTextRegressionTest {
         scenario("alt punctuation corrects") {
             it.type("see teh")
             it.key(16, '.', alt = true)
-            // A period followed by a space is a sentence ending.
-            it.type(" ")
         }
         scenario("backspace inside word") {
             it.type("see abc")
@@ -185,12 +183,12 @@ class NormalEditTextRegressionTest {
 
         val expected = linkedMapOf(
             "space" to "I want that and those cards. ",
-            "punctuation" to "see the, and cards. ",
+            "punctuation" to "see the, and cards.",
             "middle of field" to " beforethe  after",
             "shift" to "see And see team ",
             "shift disables autocap" to "hello ab b",
             "alt symbols" to "see @1# world ",
-            "alt punctuation corrects" to "see the. ",
+            "alt punctuation corrects" to "see the.",
             "backspace inside word" to "see and ",
             "backspace undo" to "see teh ",
             "backspace after space" to "see goo",
