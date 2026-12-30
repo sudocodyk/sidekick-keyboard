@@ -22,19 +22,23 @@ data class SuggestionPill(
 )
 
 /**
- * Dictionary + autocorrect engine (v1.1.0).
+ * Dictionary + iPhone-style autocorrect engine (v1.2.0).
  *
  * Autocorrect-on-Space policy:
- *  1. Words the user accepted (personal dictionary / undo / 3x auto-learned) are never changed.
+ *  1. Words the user explicitly accepted (personal dictionary via Backspace undo or literal pill tap)
+ *     are never changed.
  *  2. Unambiguous contractions (im -> I'm, dont -> don't, i -> I, ...) are applied.
- *  3. Explicit common misspellings & run-together phrase splits (alot -> a lot, inthe -> in the).
- *  4. Any known dictionary word or built-in everyday/texting/Disney whitelist word is never changed.
- *  5. Plurals of known words (epcots, todays, disneys, mickeys, moms) are never chopped; the
- *     apostrophe possessive (Epcot's, today's, Mom's) is offered on the suggestion bar.
- *  6. Bounced physical keys (thhe -> the, annd -> and, pllanning -> planning, sittiing -> sitting)
- *     are fixed, while genuine expressive stretches (soooo, nooo, yaaay, heyy, yess) stay as typed.
- *  7. Unknown 3-4 letter words: single edit to a common word with clear margin.
- *  8. Unknown 5+ letter words: up to two edits to a common word, else conservative 2-word split.
+ *  3. Explicit common & phonetic misspellings & run-together phrase splits.
+ *  4. Known dictionary words & everyday/casual/Disney whitelist words are never changed.
+ *  5. Plurals of known words (epcots, todays, disneys, mickeys, moms) are protected unless the
+ *     typed token is a high-confidence adjacent-key typo of a much more common word (e.g. goos -> good).
+ *  6. Bounced physical keys (thhe -> the, annd -> and, pllanning -> planning) are fixed, while
+ *     expressive stretches (soooo, nooo, yaaay, heyy, yess) stay as typed.
+ *  7. Context-aware noisy-channel candidate ranking using previousWord + BigramPredictor,
+ *     QWERTY adjacency, transpositions, first-letter fidelity, and 2-edit support for longer
+ *     words and adjacent-key 4-letter typos (gppd/giid -> good).
+ *  8. 3-slot iPhone-style suggestion pills: left = quoted literal typed word, middle = highlighted
+ *     pending correction, right = alternative suggestion.
  */
 class SpellEngine(
     entries: List<Pair<String, Long>>,
@@ -64,7 +68,7 @@ class SpellEngine(
                 for (i in w.indices) {
                     val del = w.removeRange(i, i + 1)
                     val list = tempDeletes.getOrPut(del) { ArrayList(2) }
-                    if (list.size < 12) {
+                    if (list.size < 14) {
                         list.add(idx)
                     }
                 }
@@ -116,6 +120,9 @@ class SpellEngine(
     private fun frequencyOf(lower: String): Long =
         wordToIndex[lower]?.let { freqs[it] } ?: if (EVERYDAY_WHITELIST.contains(lower)) WHITELIST_FREQ else 0L
 
+    private fun rankOf(lower: String): Int =
+        wordToIndex[lower] ?: if (EVERYDAY_WHITELIST.contains(lower)) 1500 else Int.MAX_VALUE
+
     private fun isCommonWord(lower: String): Boolean {
         if (EVERYDAY_WHITELIST.contains(lower)) return true
         val idx = wordToIndex[lower] ?: return false
@@ -139,7 +146,8 @@ class SpellEngine(
 
         // 1. Words the user explicitly accepted (personal dictionary, undo, verbatim tap) always win.
         if (isPersonalWord(lower)) {
-            val alts = findCandidates(lower, limit = 2).filterNot { it.equals(lower, ignoreCase = true) }
+            val alts = findCandidates(lower, limit = 2, previousWord = previousWord, bigramPredictor = bigramPredictor)
+                .filterNot { it.equals(lower, ignoreCase = true) }
             return buildPillsForValid(rawWord, alts)
         }
 
@@ -160,7 +168,7 @@ class SpellEngine(
                 val cased = if (unusualCaps && letters.all { it.isUpperCase() }) contraction.uppercase()
                     else applyCasing(rawWord, contraction)
                 val willCorrect = autocorrectEnabled && !unusualCaps && cased != rawWord
-                val extra = findCandidates(lower, limit = 2)
+                val extra = findCandidates(lower, limit = 2, previousWord = previousWord, bigramPredictor = bigramPredictor)
                     .filterNot { it.equals(lower, true) || it.equals(contraction, true) }
                     .map { applyCasing(rawWord, it) }
                 return buildPills(rawWord, cased, willCorrect, extra)
@@ -171,11 +179,11 @@ class SpellEngine(
             return buildPillsForValid(rawWord, emptyList())
         }
 
-        // 3a. Explicit common misspellings & run-together phrase splits (for non-valid words).
+        // 3a. Explicit common & phonetic misspellings & run-together phrase splits (for non-valid words).
         val override = COMMON_MISSPELLINGS[lower] ?: PHRASE_SPLITS[lower]
         if (override != null && !EVERYDAY_WHITELIST.contains(lower)) {
             val cased = applyCasing(rawWord, override)
-            val extra = findCandidates(lower, limit = 2)
+            val extra = findCandidates(lower, limit = 2, previousWord = previousWord, bigramPredictor = bigramPredictor)
                 .filterNot { it.equals(override, true) || it.equals(lower, true) }
                 .map { applyCasing(rawWord, it) }
             return buildPills(rawWord, cased, autocorrectEnabled, extra)
@@ -235,14 +243,26 @@ class SpellEngine(
             return buildPillsForValid(rawWord, emptyList())
         }
 
+        val scored = scoredCandidates(lower, previousWord, bigramPredictor)
+
         // 5. Plural & possessive protection: if word ends in 's' (not 'ss', len >= 4) and
         // word.dropLast(1) is a known word (epcots, todays, disneys, mickeys, moms, dans),
-        // NEVER chop the 's'; offer the possessive (Epcot's, today's, Mom's) on the bar.
+        // protect it — UNLESS the typed word is a 1-adjacent-key typo of a much more common word
+        // (e.g. "goos" -> "good" instead of "goo's").
         if (lower.endsWith("s") && lower.length >= 4 && !lower.endsWith("ss")) {
             val stem = lower.dropLast(1)
             if (isKnownWord(stem)) {
-                val possessive = rawWord.dropLast(1) + "'s"
-                return buildPillsForValid(rawWord, listOf(possessive))
+                val topAdj = scored.firstOrNull {
+                    it.edits == 1 &&
+                        it.word.length == lower.length &&
+                        isSinglePlausibleTypo(lower, it.word) &&
+                        rankOf(it.word) < 1500 &&
+                        frequencyOf(it.word) >= 25L * frequencyOf(stem).coerceAtLeast(1L)
+                }
+                if (topAdj == null) {
+                    val possessive = rawWord.dropLast(1) + "'s"
+                    return buildPillsForValid(rawWord, listOf(possessive))
+                }
             }
         }
 
@@ -256,11 +276,10 @@ class SpellEngine(
                     return buildPillsForValid(rawWord, extra)
                 }
                 val cased = applyCasing(rawWord, base)
-                return buildPills(rawWord, cased, cased != rawWord, emptyList())
+                val alts = scored.filterNot { it.word.equals(base, true) }.take(2).map { applyCasing(rawWord, it.word) }
+                return buildPills(rawWord, cased, cased != rawWord, alts)
             }
         }
-
-        val scored = scoredCandidates(lower)
 
         // 7. 1-2 letter words are never hijacked on Space; suggestions may still show.
         if (lower.length <= 2) {
@@ -284,17 +303,27 @@ class SpellEngine(
                 runnerUp.score - best.score >= MARGIN ||
                 (best.score < runnerUp.score && bestFreq >= FREQUENCY_DOMINANCE * frequencyOf(runnerUp.word).coerceAtLeast(1L)) ||
                 (best.edits == 1 && isAdjacentTransposition(lower, best.word) &&
-                    others.none { it.score - best.score < MARGIN && it.edits == 1 && isAdjacentTransposition(lower, it.word) })
+                    others.none { it.score - best.score < MARGIN && it.edits == 1 && isAdjacentTransposition(lower, it.word) }) ||
+                (bigramPredictor != null && previousWord != null &&
+                    bigramPredictor.bigramRank(previousWord, best.word) >= 0 &&
+                    bigramPredictor.bigramRank(previousWord, runnerUp.word) < 0)
 
             val eligible = best.word.length >= 3 && if (lower.length <= 4) {
-                best.edits == 1 &&
+                val singleEditOk = best.edits == 1 &&
                     isSinglePlausibleTypo(lower, best.word) &&
                     isCommonWord(best.word) &&
                     clearMargin
+                val adjDoubleEditOk = lower.length == 4 &&
+                    best.edits == 2 &&
+                    best.word.length == 4 &&
+                    best.weighted <= 1.05 &&
+                    rankOf(best.word) < 2500 &&
+                    clearMargin
+                singleEditOk || adjDoubleEditOk
             } else {
                 best.edits in 1..2 &&
-                    best.weighted <= (if (best.edits == 1) 1.05 else 1.6) &&
-                    (best.edits == 1 || abs(best.word.length - lower.length) <= 1) &&
+                    best.weighted <= (if (best.edits == 1) 1.15 else 1.75) &&
+                    (best.edits == 1 || abs(best.word.length - lower.length) <= 2) &&
                     isCommonWord(best.word) &&
                     clearMargin
             }
@@ -302,7 +331,7 @@ class SpellEngine(
             if (eligible) {
                 val casedTop = applyCasing(rawWord, best.word)
                 val shouldAutocorrect = autocorrectEnabled && casedTop != rawWord
-                val rest = scored.drop(1).take(2).map { applyCasing(rawWord, it.word) }
+                val rest = others.take(2).map { applyCasing(rawWord, it.word) }
                 return buildPills(rawWord, casedTop, shouldAutocorrect, rest)
             }
         }
@@ -329,14 +358,6 @@ class SpellEngine(
     private fun hasRepeatedRun(lower: String): Boolean =
         lower.indices.any { i -> i > 0 && lower[i] == lower[i - 1] }
 
-    /**
-     * Resolves bounced physical keys and stretched/expressive spellings.
-     * - Tests single-run reductions (so pllanning -> planning, sittiing -> sitting, mmatter -> matter)
-     *   as well as run collapses to 2 (happpy -> happy, betttter -> better) and 1 (thhe -> the).
-     * - Marks genuine expressive stretches (soooo, nooo, yaaay, ohhh, heyy, yess, ahhh, ummm)
-     *   as expressive=true so they stay as typed, while bounced keys on short words
-     *   (thhe, annd, wwas, ffun, ggot) are corrected.
-     */
     private fun stretchedBase(lower: String): Pair<String, Boolean>? {
         val runs = ArrayList<Pair<Int, Int>>()
         var i = 0
@@ -349,13 +370,11 @@ class SpellEngine(
         }
         if (runs.isEmpty()) return null
 
-        // Collect valid single-run reductions and max-2 collapse, picking highest frequency.
         val candidates = LinkedHashSet<String>()
         val c2 = collapseRuns(lower, 2)
         if (c2 != lower && isDictionaryOrWhitelist(c2)) candidates.add(c2)
 
         for ((start, len) in runs) {
-            // Reduce this single run by 1 char (handles pllanning -> planning, sittiing -> sitting)
             val minus1 = lower.removeRange(start, start + 1)
             if (isDictionaryOrWhitelist(minus1)) candidates.add(minus1)
             if (len >= 3) {
@@ -389,10 +408,6 @@ class SpellEngine(
         return base to expressive
     }
 
-    /**
-     * Conservative general two-word split for unknown words of length >= 6 where BOTH halves
-     * are high-frequency known English words.
-     */
     private fun findTwoWordSplit(lower: String): String? {
         if (lower.length < 6) return null
         var bestSplit: String? = null
@@ -431,6 +446,12 @@ class SpellEngine(
         )
     }
 
+    /**
+     * 3-slot iPhone-style pill layout:
+     * - Left: quoted literal typed word ("rawWord") — tapping keeps verbatim and learns it
+     * - Middle: highlighted pending correction (committed on Space/punctuation)
+     * - Right: best alternative suggestion (when available)
+     */
     private fun buildPills(
         rawWord: String,
         primary: String,
@@ -468,10 +489,19 @@ class SpellEngine(
         )
     }
 
-    private fun findCandidates(query: String, limit: Int): List<String> =
-        scoredCandidates(query).take(limit).map { it.word }
+    private fun findCandidates(
+        query: String,
+        limit: Int,
+        previousWord: String? = null,
+        bigramPredictor: BigramPredictor? = null,
+    ): List<String> =
+        scoredCandidates(query, previousWord, bigramPredictor).take(limit).map { it.word }
 
-    private fun scoredCandidates(query: String): List<Candidate> {
+    private fun scoredCandidates(
+        query: String,
+        previousWord: String? = null,
+        bigramPredictor: BigramPredictor? = null,
+    ): List<Candidate> {
         val candidateIndices = HashSet<Int>(64)
 
         deleteIndex[query]?.forEach { candidateIndices.add(it) }
@@ -491,18 +521,43 @@ class SpellEngine(
                 for (j in d1.indices) {
                     val d2 = d1.removeRange(j, j + 1)
                     wordToIndex[d2]?.let { candidateIndices.add(it) }
-                    if (query.length >= 5) {
-                        deleteIndex[d2]?.forEach { candidateIndices.add(it) }
+                    deleteIndex[d2]?.forEach { candidateIndices.add(it) }
+                }
+            }
+            // Fast O(1) check for doubled-letter adjacent-key slips (e.g. gppd/giid -> good, lppk -> look, nwwd -> need)
+            for (i in 0 until query.length - 1) {
+                if (query[i] == query[i + 1]) {
+                    val ch = query[i]
+                    for (neighbor in 'a'..'z') {
+                        if (neighbor != ch && QwertyLayout.areAdjacentKeys(ch, neighbor)) {
+                            val alt = query.substring(0, i) + neighbor + neighbor + query.substring(i + 2)
+                            wordToIndex[alt]?.let { candidateIndices.add(it) }
+                        }
                     }
+                }
+            }
+        }
+
+        // Fast transposition + 1-edit lookup for 6+ letter words (e.g. euqilment -> equipment, qysetions -> questions)
+        if (query.length >= 6) {
+            for (i in 0 until query.length - 1) {
+                if (query[i] == query[i + 1]) continue
+                val swapped = query.substring(0, i) + query[i + 1] + query[i] + query.substring(i + 2)
+                wordToIndex[swapped]?.let { candidateIndices.add(it) }
+                deleteIndex[swapped]?.forEach { candidateIndices.add(it) }
+                for (k in swapped.indices) {
+                    val sd1 = swapped.removeRange(k, k + 1)
+                    wordToIndex[sd1]?.let { candidateIndices.add(it) }
+                    deleteIndex[sd1]?.forEach { candidateIndices.add(it) }
                 }
             }
         }
 
         if (candidateIndices.isEmpty()) return emptyList()
 
-        val maxEdits = if (query.length >= 5) 2 else 1
-        val maxLenDiff = maxEdits
-        val maxWeighted = if (query.length >= 5) 2.1 else 1.25
+        val maxEdits = if (query.length >= 4) 2 else 1
+        val maxLenDiff = if (query.length >= 5) 2 else 1
+        val maxWeighted = if (query.length >= 5) 2.25 else 1.35
 
         val scored = ArrayList<Candidate>(candidateIndices.size)
         for (idx in candidateIndices) {
@@ -513,8 +568,21 @@ class SpellEngine(
             if (edits > maxEdits + 1) continue
             val dist = QwertyLayout.weightedDistance(query, cand)
             if (dist > maxWeighted && edits > maxEdits) continue
-            val freqBonus = ln(freqs[idx].coerceAtLeast(1L).toDouble()) * 0.085
-            val score = dist + (edits - 1).coerceAtLeast(0) * 0.25 - freqBonus
+
+            val firstCharPenalty = when {
+                query[0] == cand[0] -> 0.0
+                QwertyLayout.areAdjacentKeys(query[0], cand[0]) -> 0.06
+                else -> 0.22
+            }
+            val freqBonus = ln(freqs[idx].coerceAtLeast(1L).toDouble()) * 0.125
+            val contextRank = bigramPredictor?.bigramRank(previousWord, cand) ?: -1
+            val contextBonus = when {
+                contextRank == 0 -> 0.55
+                contextRank in 1..2 -> 0.40
+                contextRank >= 3 -> 0.25
+                else -> 0.0
+            }
+            val score = dist + firstCharPenalty + (edits - 1).coerceAtLeast(0) * 0.22 - freqBonus - contextBonus
             scored.add(Candidate(cand, edits, dist, score))
         }
 
@@ -537,12 +605,12 @@ class SpellEngine(
     }
 
     companion object {
-        private const val COMMON_RANK_LIMIT = 20000
+        private const val COMMON_RANK_LIMIT = 22000
         private const val SPLIT_RANK_2CHAR = 500
         private const val SPLIT_RANK_3PLUS = 3000
         private const val WHITELIST_FREQ = 15_000_000L
-        private const val MARGIN = 0.30
-        private const val FREQUENCY_DOMINANCE = 5L
+        private const val MARGIN = 0.14
+        private const val FREQUENCY_DOMINANCE = 3L
         private const val TRANSPOSITION_PREFERENCE = 0.45
 
         fun isAdjacentTransposition(typed: String, cand: String): Boolean {
@@ -709,10 +777,10 @@ class SpellEngine(
             "wdw", "epcot", "disney", "mickey", "minnie", "goofy", "donald", "daisy", "pluto",
             "skyliner", "monorail", "titan", "sidekick", "bluebubbles", "gcam", "cody", "dan",
             "spotify", "orlando", "mom", "dad",
-            // v1.1.0 casual/texting words
+            // v1.1.0 + v1.2.0 casual/texting words
             "prolly", "tryna", "shoulda", "coulda", "woulda", "mighta", "musta", "yknow", "gnight",
             "hbu", "highkey", "nocap", "bcuz", "thnx", "imessage", "sus", "bestie", "omfg", "wtf",
-            "razr", "cmon", "becuz", "fuck", "fucked", "fucking", "shit", "damn",
+            "razr", "cmon", "becuz", "fuck", "fucked", "fucking", "shit", "damn", "bruh",
             // other very common short texting / everyday words
             "ur", "u", "k", "kk", "aw", "ow", "ew", "hm", "mm", "mmm", "hehe", "ikr", "ily",
             "ttyl", "nvm", "jk", "ofc", "tv", "ad", "bf", "gf", "bff", "sup", "wassup", "gotcha",
@@ -723,24 +791,57 @@ class SpellEngine(
 
         val COMMON_MISSPELLINGS: Map<String, String> = mapOf(
             "teh" to "the",
+            "hte" to "the",
+            "adn" to "and",
             "abd" to "and",
+            "ans" to "and",
+            "rhat" to "that",
+            "taht" to "that",
+            "waht" to "what",
+            "jsut" to "just",
+            "wnat" to "want",
+            "wich" to "which",
+            "whre" to "where",
+            "thre" to "there",
+            "fomr" to "from",
+            "tiem" to "time",
+            "sory" to "sorry",
+            "plase" to "please",
+            "prtty" to "pretty",
+            "happend" to "happened",
+            "foward" to "forward",
+            "rember" to "remember",
+            "remeber" to "remember",
+            "probly" to "probably",
+            "probaly" to "probably",
+            "tommorw" to "tomorrow",
+            "disapoint" to "disappoint",
+            "keybord" to "keyboard",
+            "minuts" to "minutes",
+            "sometims" to "sometimes",
             "qwerrty" to "qwerty",
             "definately" to "definitely",
             "definetly" to "definitely",
+            "defintely" to "definitely",
+            "definitly" to "definitely",
             "recieve" to "receive",
             "seperate" to "separate",
             "seperete" to "separate",
             "becuase" to "because",
+            "becasue" to "because",
+            "beacuse" to "because",
             "thier" to "their",
             "tommorow" to "tomorrow",
             "tommorrow" to "tomorrow",
             "tomorow" to "tomorrow",
             "freind" to "friend",
+            "firend" to "friend",
             "untill" to "until",
             "accomodate" to "accommodate",
             "occured" to "occurred",
             "wierd" to "weird",
             "beleive" to "believe",
+            "belive" to "believe",
             "acheive" to "achieve",
             "goverment" to "government",
             "enviroment" to "environment",
@@ -755,6 +856,7 @@ class SpellEngine(
             "febuary" to "February",
             "wensday" to "Wednesday",
             "wendsday" to "Wednesday",
+            "wednesay" to "Wednesday",
             "restaraunt" to "restaurant",
             "resturant" to "restaurant",
             "priviledge" to "privilege",
@@ -764,15 +866,12 @@ class SpellEngine(
             "occassion" to "occasion",
             "persistant" to "persistent",
             "recomend" to "recommend",
+            "reccomend" to "recommend",
             "rythm" to "rhythm",
             "suprise" to "surprise",
+            "surprize" to "surprise",
             "truely" to "truly",
             "vaccuum" to "vacuum",
-            "wich" to "which",
-            "waht" to "what",
-            "taht" to "that",
-            "jsut" to "just",
-            // v1.1.0 misspelling fixes
             "alot" to "a lot",
             "fourty" to "forty",
             "realy" to "really",
@@ -785,6 +884,22 @@ class SpellEngine(
             "shouldof" to "should have",
             "couldof" to "could have",
             "wouldof" to "would have",
+            "scedule" to "schedule",
+            "schedual" to "schedule",
+            "libary" to "library",
+            "diffrent" to "different",
+            "diferent" to "different",
+            "immediatly" to "immediately",
+            "unfortunatly" to "unfortunately",
+            "completly" to "completely",
+            "basicaly" to "basically",
+            "actualy" to "actually",
+            "actully" to "actually",
+            "intresting" to "interesting",
+            "writting" to "writing",
+            "yesteday" to "yesterday",
+            "yeasterday" to "yesterday",
+            "yesturday" to "yesterday",
         )
 
         val PHRASE_SPLITS: Map<String, String> = mapOf(

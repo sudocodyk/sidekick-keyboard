@@ -349,19 +349,14 @@ class V110UpgradesTest {
         )
         controller.settings = KeyboardSettings(autoCapitalize = false)
 
-        // Type unknown friend name "Zaphod" 3 times as-is
+        // v1.2.0: Uncorrected unknown words typed 3 times on Space are NOT auto-learned
+        // (prevents learning typos). PersonalDictionary only learns on deliberate rejection.
         typeWord(controller, port, "hi"); controller.onSpace(port)
-        typeWord(controller, port, "Zaphod"); controller.onSpace(port)
-        assertEquals(1, personal.countFor("zaphod"))
+        repeat(3) {
+            typeWord(controller, port, "Zaphod"); controller.onSpace(port)
+        }
         assertTrue(learned.isEmpty())
-
-        typeWord(controller, port, "Zaphod"); controller.onSpace(port)
-        assertEquals(2, personal.countFor("zaphod"))
-        assertTrue(learned.isEmpty())
-
-        typeWord(controller, port, "Zaphod"); controller.onSpace(port)
-        assertEquals(listOf("Zaphod"), learned)
-        assertTrue(engine.isPersonalWord("zaphod"))
+        assertFalse(engine.isPersonalWord("zaphod"))
 
         // State serialization round-trip
         personal.recordTypedUnknown("Boba", wasAutoCapitalized = false)

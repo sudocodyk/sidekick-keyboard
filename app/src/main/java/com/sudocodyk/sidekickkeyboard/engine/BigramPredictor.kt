@@ -6,7 +6,7 @@ import java.io.InputStreamReader
 
 /**
  * Lightweight conversational next-word predictor + contextual disambiguator
- * for common pairs (its/it's, their/there).
+ * for common pairs (its/it's, their/there) and context-aware candidate ranking.
  */
 class BigramPredictor(
     private val bigrams: Map<String, List<String>>,
@@ -29,6 +29,18 @@ class BigramPredictor(
                 display
             }
         }
+    }
+
+    /**
+     * Returns 0-based rank if [candidate] is a predicted next word after [previousWord],
+     * or -1 if not found. Used by [SpellEngine] to break ties between competing typo candidates
+     * using the previous word (e.g. "going thre" -> "there", "coming fomr" -> "from").
+     */
+    fun bigramRank(previousWord: String?, candidate: String): Int {
+        val prev = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return -1
+        val list = bigrams[prev] ?: return -1
+        val target = candidate.lowercase()
+        return list.indexOfFirst { it.equals(target, ignoreCase = true) }
     }
 
     /**

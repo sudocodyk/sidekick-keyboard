@@ -43,6 +43,7 @@ class TypingSessionController(
     )
 
     private val composing = StringBuilder()
+    private var editorComposingActive: Boolean = false
     private var composingWasAutoCapped: Boolean = false
     private var lastSpaceAtMs: Long = 0L
     private var lastSpaceEligibleForDoubleSpace: Boolean = false
@@ -50,10 +51,12 @@ class TypingSessionController(
     private var currentSuggestions: SuggestionResult? = null
 
     val composingWord: String get() = composing.toString()
+    val isEditorComposingActive: Boolean get() = editorComposingActive
 
     fun resetSession(policy: InputTypeGuard.Policy) {
         inputPolicy = policy
         composing.clear()
+        editorComposingActive = false
         composingWasAutoCapped = false
         lastSpaceAtMs = 0L
         lastSpaceEligibleForDoubleSpace = false
@@ -64,6 +67,7 @@ class TypingSessionController(
 
     fun onCursorMovedExternally() {
         composing.clear()
+        editorComposingActive = false
         composingWasAutoCapped = false
         lastSpaceEligibleForDoubleSpace = false
         undoState = null
@@ -71,12 +75,82 @@ class TypingSessionController(
         onSuggestionsChanged(null)
     }
 
+    /**
+     * Handles Android's InputMethodService.onUpdateSelection safely across EditText, Flutter
+     * (BlueBubbles), Jetpack Compose, React Native, and WebView editors.
+     *
+     * Many modern editors emit candidatesStart=-1, candidatesEnd=-1 (dropping the composing span)
+     * or lag by one character during fast physical QWERTY typing. Instead of blindly wiping
+     * [composing], we verify whether the text before cursor still ends with [composing] and
+     * seamlessly fall back to non-composing replacement if the editor dropped the span.
+     *
+     * @return true if an actual external cursor move occurred and composing was cleared.
+     */
+    fun onSelectionChanged(
+        port: TextPort,
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ): Boolean {
+        if (composing.isEmpty()) return false
+
+        // User selected a range of text -> external action.
+        if (newSelStart != newSelEnd) {
+            onCursorMovedExternally()
+            return true
+        }
+
+        val current = composing.toString()
+
+        // Editor reports an active composing span.
+        if (candidatesStart >= 0 && candidatesEnd >= 0) {
+            if (newSelStart == candidatesEnd) {
+                editorComposingActive = true
+                return false
+            }
+            val before = port.getTextBeforeCursor(current.length + 1).toString()
+            if (before.endsWith(current) || (current.length > 1 && before.endsWith(current.dropLast(1)))) {
+                return false
+            }
+            onCursorMovedExternally()
+            return true
+        }
+
+        // Editor reported candidatesStart=-1, candidatesEnd=-1 (dropped composing span or doesn't report it).
+        val before = port.getTextBeforeCursor(current.length + 1).toString()
+        if (before.endsWith(current)) {
+            editorComposingActive = false
+            return false
+        }
+        if (current.length > 1 && before.endsWith(current.dropLast(1))) {
+            editorComposingActive = false
+            return false
+        }
+        // Broken/null getTextBeforeCursor while cursor simply advanced by 0 or 1 char during typing.
+        if (before.isEmpty() && newSelStart > 0 && (newSelStart == oldSelStart || newSelStart == oldSelStart + 1)) {
+            editorComposingActive = false
+            return false
+        }
+
+        onCursorMovedExternally()
+        return true
+    }
+
     fun finishComposingForExternalAction(port: TextPort) {
         if (composing.isNotEmpty()) {
             val typed = composing.toString()
+            val hadSpan = editorComposingActive
             composing.clear()
+            editorComposingActive = false
             composingWasAutoCapped = false
-            port.commitText(typed)
+            if (hadSpan) {
+                port.commitText(typed)
+            } else {
+                port.finishComposingText()
+            }
         } else {
             port.finishComposingText()
         }
@@ -93,7 +167,8 @@ class TypingSessionController(
 
         val autoCap = shouldAutoCapChar(port, rawChar, shiftHeld)
         val ch = if (autoCap) rawChar.uppercaseChar() else rawChar
-        if (composing.isEmpty()) {
+        val startingWord = composing.isEmpty()
+        if (startingWord) {
             composingWasAutoCapped = autoCap
         }
 
@@ -103,7 +178,13 @@ class TypingSessionController(
         }
 
         composing.append(ch)
-        port.setComposingText(composing.toString())
+        if (startingWord || editorComposingActive) {
+            editorComposingActive = true
+            port.setComposingText(composing.toString())
+        } else {
+            // Editor dropped composing span (e.g. Flutter/Compose); append without duplicating.
+            port.commitText(ch.toString())
+        }
         refreshSuggestions(port)
     }
 
@@ -118,12 +199,49 @@ class TypingSessionController(
         }
     }
 
+    private fun commitReplacement(port: TextPort, typed: String, replacement: String) {
+        val hadSpan = editorComposingActive
+        editorComposingActive = false
+        if (hadSpan) {
+            port.commitText(replacement)
+        } else if (replacement.startsWith(typed)) {
+            val suffix = replacement.substring(typed.length)
+            if (suffix.isNotEmpty()) port.commitText(suffix)
+        } else {
+            if (typed.isNotEmpty()) port.deleteSurroundingText(typed.length, 0)
+            port.commitText(replacement)
+        }
+    }
+
+    private fun maybeApplyContextPhraseFix(
+        port: TextPort,
+        prevWord: String?,
+        finalWord: String,
+        trailing: String,
+    ): UndoState.Autocorrect? {
+        if (prevWord.isNullOrEmpty() || !settings.autocorrectOnSpace || !inputPolicy.allowAutocorrect) return null
+        val replacementPrev = CONTEXT_PHRASE_FIXES[prevWord.lowercase() to finalWord.lowercase()] ?: return null
+        val fixedPrev = SpellEngine.applyCasing(prevWord, replacementPrev)
+        if (fixedPrev == prevWord) return null
+        val oldPhrase = "$prevWord $finalWord$trailing"
+        val before = port.getTextBeforeCursor(oldPhrase.length).toString()
+        if (before != oldPhrase) return null
+        val newPhrase = "$fixedPrev $finalWord$trailing"
+        port.deleteSurroundingText(oldPhrase.length, 0)
+        port.commitText(newPhrase)
+        return UndoState.Autocorrect(
+            originalTyped = "$prevWord $finalWord",
+            committedWord = "$fixedPrev $finalWord",
+            trailing = trailing,
+        )
+    }
+
     fun onSpace(port: TextPort) {
         val now = clock()
 
         if (composing.isNotEmpty()) {
             val typed = composing.toString()
-            val wasAutoCapped = composingWasAutoCapped
+            val prevWord = extractPreviousWord(port, composingLength = typed.length)
             composing.clear()
             composingWasAutoCapped = false
 
@@ -132,7 +250,7 @@ class TypingSessionController(
                 textShortcutStore?.lookup(typed)
             } else null
             if (shortcutExpansion != null) {
-                port.commitText("$shortcutExpansion ")
+                commitReplacement(port, typed, "$shortcutExpansion ")
                 undoState = UndoState.TextShortcut(
                     originalTyped = typed,
                     expansion = shortcutExpansion,
@@ -152,7 +270,7 @@ class TypingSessionController(
                 suggestion.willAutocorrect
 
             val finalWord = if (useAutocorrect) suggestion.primary else typed
-            port.commitText("$finalWord ")
+            commitReplacement(port, typed, "$finalWord ")
 
             if (useAutocorrect && finalWord != typed) {
                 undoState = UndoState.Autocorrect(
@@ -161,16 +279,8 @@ class TypingSessionController(
                     trailing = " ",
                 )
             } else {
-                undoState = null
-                // Auto-learn unknown words typed as-is 3 times.
-                if (inputPolicy.allowSuggestions && !spellEngine.isKnownWord(typed)) {
-                    val promoted = personalDictionary?.recordTypedUnknown(typed, wasAutoCapitalized = wasAutoCapped)
-                    if (personalDictionary != null) onAutoLearnStateChanged()
-                    if (promoted != null) {
-                        spellEngine.addPersonalWord(promoted)
-                        onLearnPersonalWord(promoted)
-                    }
-                }
+                // Check retroactive 2-word context phrase fixes (e.g. "lighting lanes" -> "lightning lanes").
+                undoState = maybeApplyContextPhraseFix(port, prevWord, finalWord, " ")
             }
 
             lastSpaceAtMs = now
@@ -248,9 +358,12 @@ class TypingSessionController(
                 if (before == expected) {
                     port.deleteSurroundingText(expected.length, 0)
                     port.commitText(undo.originalTyped + undo.trailing)
-                    spellEngine.addPersonalWord(undo.originalTyped)
-                    personalDictionary?.clearCandidate(undo.originalTyped)
-                    onLearnPersonalWord(undo.originalTyped)
+                    // Learn ONLY single-word deliberate rejections.
+                    if (' ' !in undo.originalTyped) {
+                        spellEngine.addPersonalWord(undo.originalTyped)
+                        personalDictionary?.clearCandidate(undo.originalTyped)
+                        onLearnPersonalWord(undo.originalTyped)
+                    }
                     currentSuggestions = null
                     onSuggestionsChanged(null)
                     return true
@@ -262,12 +375,22 @@ class TypingSessionController(
         if (composing.isNotEmpty()) {
             composing.deleteCharAt(composing.length - 1)
             if (composing.isEmpty()) {
+                val hadSpan = editorComposingActive
+                editorComposingActive = false
                 composingWasAutoCapped = false
-                port.commitText("")
+                if (hadSpan) {
+                    port.commitText("")
+                } else {
+                    port.deleteSurroundingText(1, 0)
+                }
                 currentSuggestions = null
                 onSuggestionsChanged(null)
             } else {
-                port.setComposingText(composing.toString())
+                if (editorComposingActive) {
+                    port.setComposingText(composing.toString())
+                } else {
+                    port.deleteSurroundingText(1, 0)
+                }
                 refreshSuggestions(port)
             }
             return true
@@ -287,6 +410,7 @@ class TypingSessionController(
 
         if (composing.isNotEmpty()) {
             val typed = composing.toString()
+            val prevWord = extractPreviousWord(port, composingLength = typed.length)
             val suggestion = currentSuggestions ?: evaluateSuggestions(typed, port)
             val isAutoCommitPunct = ch in AUTO_COMMIT_PUNCTUATION
             val useAutocorrect = isAutoCommitPunct &&
@@ -297,7 +421,7 @@ class TypingSessionController(
             val finalWord = if (useAutocorrect) suggestion.primary else typed
             composing.clear()
             composingWasAutoCapped = false
-            port.commitText("$finalWord$ch")
+            commitReplacement(port, typed, "$finalWord$ch")
             currentSuggestions = null
             onSuggestionsChanged(null)
 
@@ -307,12 +431,13 @@ class TypingSessionController(
                     committedWord = finalWord,
                     trailing = ch.toString(),
                 )
+            } else if (isAutoCommitPunct) {
+                undoState = maybeApplyContextPhraseFix(port, prevWord, finalWord, ch.toString())
             }
             return
         }
 
         // Smart punctuation spacing: typing , . ? ! ; : right after "word " snaps it to "word,".
-        // Never strip after double-space-period or when punctuation already precedes the space.
         if (
             ch in AUTO_COMMIT_PUNCTUATION &&
             prevUndo != UndoState.DoubleSpacePeriod
@@ -345,7 +470,7 @@ class TypingSessionController(
             val finalWord = if (useAutocorrect) suggestion.primary else typed
             composing.clear()
             composingWasAutoCapped = false
-            port.commitText(finalWord)
+            commitReplacement(port, typed, finalWord)
         }
         currentSuggestions = null
         onSuggestionsChanged(null)
@@ -355,8 +480,9 @@ class TypingSessionController(
         val typed = composing.toString()
         composing.clear()
         composingWasAutoCapped = false
-        port.commitText("${pill.commitText} ")
+        commitReplacement(port, typed, "${pill.commitText} ")
 
+        // Deliberate rejection of autocorrect by tapping the quoted literal word -> learn it.
         if (pill.isLiteral && typed.isNotEmpty() && !spellEngine.isKnownWord(typed)) {
             spellEngine.addPersonalWord(typed)
             personalDictionary?.clearCandidate(typed)
@@ -377,7 +503,7 @@ class TypingSessionController(
             val typed = composing.toString()
             composing.clear()
             composingWasAutoCapped = false
-            port.commitText(typed)
+            commitReplacement(port, typed, typed)
         }
         currentSuggestions = null
         onSuggestionsChanged(null)
@@ -391,7 +517,6 @@ class TypingSessionController(
         val trimmedEnd = before.trimEnd(' ', '\t')
         if (trimmedEnd.isEmpty()) return true
         if (trimmedEnd.length < before.length) {
-            // Strip trailing closing quotes/brackets: `"hi." Then`, `(ok!) Then`, `"really?" Yes`
             val core = trimmedEnd.trimEnd('"', '\'', '\u201D', '\u2019', ')', ']', '\u00BB')
             if (core.isEmpty()) return false
             val last = core.last()
@@ -475,7 +600,6 @@ class TypingSessionController(
         } else ""
         val trimmed = prefix.trimEnd(' ', '\t')
         if (trimmed.isEmpty()) return null
-        // If there is sentence-ending punctuation right before the space, there is no prior word in this clause.
         val last = trimmed.last()
         if (last == '.' || last == '!' || last == '?' || last == '\n') return null
         val token = extractWordBeforeIndex(trimmed, trimmed.length)
@@ -489,6 +613,19 @@ class TypingSessionController(
         private val ABBREVIATIONS = setOf(
             "mr", "mrs", "ms", "dr", "jr", "sr", "etc", "vs", "st", "ave", "approx",
             "prof", "inc", "ltd", "co", "no", "fig", "dept", "est", "min", "max", "misc",
+        )
+
+        /**
+         * High-confidence retroactive 2-word context fixes where the first word is a valid
+         * dictionary word on its own, but unmistakable once the second word is typed.
+         */
+        private val CONTEXT_PHRASE_FIXES: Map<Pair<String, String>, String> = mapOf(
+            ("lighting" to "lanes") to "lightning",
+            ("lighting" to "lane") to "lightning",
+            ("lighting" to "bolt") to "lightning",
+            ("lighting" to "bolts") to "lightning",
+            ("lighting" to "strike") to "lightning",
+            ("lighting" to "strikes") to "lightning",
         )
 
         fun isDoubleSpacePrecedingChar(c: Char): Boolean =

@@ -25,14 +25,32 @@ class InputTypeGuardTest {
     }
 
     @Test
-    fun normalTextFieldsEnableAllAssistance() {
-        val normal = InputTypeGuard.evaluate(
-            InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_FLAG_CAP_SENTENCES
+    fun normalChatAndWebTextFieldsEnableAllAssistance() {
+        val allowed = listOf(
+            InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_FLAG_CAP_SENTENCES,
+            InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+            InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT,
+            InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT or InputTypeGuard.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+            InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_FLAG_AUTO_COMPLETE,
         )
-        assertTrue(normal.allowAutocorrect)
-        assertTrue(normal.allowAutoCap)
-        assertTrue(normal.allowDoubleSpacePeriod)
-        assertTrue(normal.allowSuggestions)
+        for (t in allowed) {
+            val policy = InputTypeGuard.evaluate(t)
+            assertTrue("Expected allowAutocorrect for 0x" + t.toString(16), policy.allowAutocorrect)
+            assertTrue("Expected allowAutoCap for 0x" + t.toString(16), policy.allowAutoCap)
+            assertTrue("Expected allowDoubleSpacePeriod for 0x" + t.toString(16), policy.allowDoubleSpacePeriod)
+            assertTrue("Expected allowSuggestions for 0x" + t.toString(16), policy.allowSuggestions)
+        }
+    }
+
+    @Test
+    fun filterFieldsAllowSuggestionsWithoutAutocorrect() {
+        val policy = InputTypeGuard.evaluate(
+            InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_VARIATION_FILTER
+        )
+        assertFalse(policy.allowAutocorrect)
+        assertFalse(policy.allowAutoCap)
+        assertFalse(policy.allowDoubleSpacePeriod)
+        assertTrue(policy.allowSuggestions)
     }
 
     @Test
@@ -53,12 +71,11 @@ class InputTypeGuardTest {
     }
 
     @Test
-    fun uriEmailAndNoSuggestionsSuppressAllAssistance() {
+    fun uriEmailAndNonTextFieldsSuppressAllAssistance() {
         val types = listOf(
             InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_VARIATION_URI,
             InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
             InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
-            InputTypeGuard.TYPE_CLASS_TEXT or InputTypeGuard.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
             InputTypeGuard.TYPE_CLASS_NUMBER,
             InputTypeGuard.TYPE_CLASS_PHONE,
             InputTypeGuard.TYPE_CLASS_DATETIME,

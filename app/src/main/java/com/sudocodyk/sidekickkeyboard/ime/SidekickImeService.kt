@@ -9,17 +9,18 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import com.sudocodyk.sidekickkeyboard.engine.BigramPredictor
 import com.sudocodyk.sidekickkeyboard.engine.ClipboardEditTarget
 import com.sudocodyk.sidekickkeyboard.engine.ClipboardHistoryStore
 import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcut
 import com.sudocodyk.sidekickkeyboard.engine.ClipboardShortcutHandler
 import com.sudocodyk.sidekickkeyboard.engine.InputTypeGuard
 import com.sudocodyk.sidekickkeyboard.engine.NumericFieldDetector
-import com.sudocodyk.sidekickkeyboard.engine.BigramPredictor
 import com.sudocodyk.sidekickkeyboard.engine.PersonalDictionary
+import com.sudocodyk.sidekickkeyboard.engine.PhysicalKeyRouter
 import com.sudocodyk.sidekickkeyboard.engine.SpellEngine
-import com.sudocodyk.sidekickkeyboard.engine.TextShortcutStore
 import com.sudocodyk.sidekickkeyboard.engine.TextPort
+import com.sudocodyk.sidekickkeyboard.engine.TextShortcutStore
 import com.sudocodyk.sidekickkeyboard.engine.TypingSessionController
 import com.sudocodyk.sidekickkeyboard.prefs.PreferencesStore
 
@@ -34,6 +35,7 @@ class SidekickImeService : InputMethodService() {
     private lateinit var personalDictionary: PersonalDictionary
     private lateinit var textShortcutStore: TextShortcutStore
     private lateinit var controller: TypingSessionController
+    private lateinit var keyRouter: PhysicalKeyRouter
     private var barView: SidekickBarView? = null
     private val clipboardHistory = ClipboardHistoryStore()
     private var clipboardManager: ClipboardManager? = null
@@ -85,6 +87,7 @@ class SidekickImeService : InputMethodService() {
                 )
             },
         )
+        keyRouter = PhysicalKeyRouter(controller)
         controller.settings = prefsStore.loadSettings()
         prefsStore.registerListener(prefListener)
         clipboardManager = getSystemService(ClipboardManager::class.java)?.also {
@@ -139,10 +142,12 @@ class SidekickImeService : InputMethodService() {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         reloadPreferences()
-        currentInputType = attribute?.inputType ?: InputTypeGuard.TYPE_NULL
-        val policy = InputTypeGuard.evaluate(currentInputType)
-        controller.resetSession(policy)
-        barView?.collapseDrawer()
+        val newInputType = attribute?.inputType ?: InputTypeGuard.TYPE_NULL
+        keyRouter.onStartInput(newInputType, restarting, currentTextPort())
+        currentInputType = newInputType
+        if (!restarting) {
+            barView?.collapseDrawer()
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -178,7 +183,6 @@ class SidekickImeService : InputMethodService() {
             return
         }
         val before = ic.getTextBeforeCursor(2, 0) ?: ""
-        // Delete a full surrogate pair (e.g. emoji) in one tap.
         val count = if (before.length == 2 && Character.isSurrogatePair(before[0], before[1])) 2 else 1
         ic.deleteSurroundingText(count, 0)
     }
@@ -214,9 +218,17 @@ class SidekickImeService : InputMethodService() {
         candidatesEnd: Int,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        if (controller.composingWord.isNotEmpty() && (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)) {
+        val movedExternally = keyRouter.onUpdateSelection(
+            port = currentTextPort(),
+            oldSelStart = oldSelStart,
+            oldSelEnd = oldSelEnd,
+            newSelStart = newSelStart,
+            newSelEnd = newSelEnd,
+            candidatesStart = candidatesStart,
+            candidatesEnd = candidatesEnd,
+        )
+        if (movedExternally) {
             currentInputConnection?.finishComposingText()
-            controller.onCursorMovedExternally()
         }
     }
 
@@ -246,57 +258,53 @@ class SidekickImeService : InputMethodService() {
             return super.onKeyDown(keyCode, event)
         }
 
-        val port = InputConnectionTextPort(ic)
-
+        // Manage drawer visibility before routing the key
         when (keyCode) {
             KeyEvent.KEYCODE_SPACE -> {
-                // Keep an auto-opened keypad visible while filling in a numeric/phone field.
                 if (!(barView?.isNumpadOpen == true && NumericFieldDetector.shouldAutoOpenNumpad(currentInputType))) {
                     barView?.collapseDrawer()
                 }
-                controller.onSpace(port)
-                return true
-            }
-            KeyEvent.KEYCODE_DEL -> {
-                if (controller.onBackspace(port)) {
-                    return true
-                }
-                return super.onKeyDown(keyCode, event)
             }
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                 barView?.collapseDrawer()
-                controller.onEnterBeforeDefault(port)
-                return super.onKeyDown(keyCode, event)
+            }
+            KeyEvent.KEYCODE_DEL -> Unit
+            else -> {
+                val unicode = event.getUnicodeChar(event.metaState)
+                if (unicode > 0 && !Character.isISOControl(unicode)) {
+                    val ch = unicode.toChar()
+                    if (barView?.isNumpadOpen == true) {
+                        if (NumericFieldDetector.shouldCollapseNumpadOnPhysicalChar(currentInputType, ch)) {
+                            barView?.collapseDrawer()
+                        }
+                    } else {
+                        barView?.collapseDrawer()
+                    }
+                }
             }
         }
 
-        val unicode = event.getUnicodeChar(event.metaState)
-        if (unicode <= 0 || Character.isISOControl(unicode)) {
-            return super.onKeyDown(keyCode, event)
-        }
-
-        val ch = unicode.toChar()
-        if (barView?.isNumpadOpen == true) {
-            if (NumericFieldDetector.shouldCollapseNumpadOnPhysicalChar(currentInputType, ch)) {
-                barView?.collapseDrawer()
-            }
-        } else {
-            barView?.collapseDrawer()
-        }
-
-        return if (!event.isAltPressed && (ch.isLetter() || ch == '\'')) {
-            val shiftHeld = event.isShiftPressed || event.isCapsLockOn
-            controller.onWordChar(port, ch, shiftHeld)
-            true
-        } else {
-            controller.onPunctuationOrSymbol(port, ch)
-            true
-        }
+        val handled = keyRouter.onKeyDown(
+            port = InputConnectionTextPort(ic),
+            key = PhysicalKeyRouter.KeyInput(
+                keyCode = keyCode,
+                unicodeChar = event.getUnicodeChar(event.metaState),
+                shiftPressed = event.isShiftPressed,
+                capsLockOn = event.isCapsLockOn,
+                altPressed = event.isAltPressed,
+                ctrlPressed = event.isCtrlPressed,
+                metaPressed = event.isMetaPressed,
+            ),
+        )
+        return if (handled) true else super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         updateModifierBadge(event)
         if (ClipboardShortcutHandler.match(keyCode, event.isCtrlPressed, event.isAltPressed, event.isMetaPressed) != null) {
+            return true
+        }
+        if (keyRouter.onKeyUp(keyCode)) {
             return true
         }
         return super.onKeyUp(keyCode, event)
@@ -317,7 +325,6 @@ class SidekickImeService : InputMethodService() {
         }
         target.finishComposingAndResetState()
         if (action == ClipboardShortcut.COPY || action == ClipboardShortcut.CUT) {
-            // Some editors update the clipboard asynchronously; capture shortly after.
             barView?.postDelayed({
                 capturePrimaryClip()
                 barView?.refreshClipboard()
@@ -350,8 +357,6 @@ class SidekickImeService : InputMethodService() {
                 return
             }
             val text = clip.getItemAt(0)?.coerceToText(this)?.toString()
-            // Only record when the system clip actually changed, so on-demand captures never
-            // re-offer a dismissed Paste pill or resurrect a cleared history.
             if (!text.isNullOrBlank() && (lastSeenClipSensitive || text != lastSeenClip)) {
                 lastSeenClip = text
                 lastSeenClipSensitive = false

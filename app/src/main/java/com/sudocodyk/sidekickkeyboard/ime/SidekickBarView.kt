@@ -268,8 +268,29 @@ class SidekickBarView(
             if (!freshForPred.isNullOrEmpty()) {
                 addFreshPastePill(p, freshForPred, weight = 1.4f)
             }
+            // iPhone-style 3-slot suggestion bar:
+            // Left = quoted typed word, Middle = highlighted pending correction, Right = alternative.
             val pills = suggestions.pills.take(maxPills)
-            for (pill in pills) {
+            val totalSlots = if (!freshForPred.isNullOrEmpty()) pills.size else 3
+            for (idx in 0 until totalSlots) {
+                if (idx > 0) {
+                    val divider = View(context).apply {
+                        setBackgroundColor(p.topHairline)
+                        layoutParams = LayoutParams(dp(1), dp(20)).apply {
+                            marginStart = dp(2)
+                            marginEnd = dp(2)
+                        }
+                    }
+                    leftContentContainer.addView(divider)
+                }
+                val pill = pills.getOrNull(idx)
+                if (pill == null) {
+                    val spacer = View(context).apply {
+                        layoutParams = LayoutParams(0, dp(34), 1f)
+                    }
+                    leftContentContainer.addView(spacer)
+                    continue
+                }
                 val tv = TextView(context).apply {
                     text = pill.label
                     gravity = Gravity.CENTER
@@ -277,7 +298,13 @@ class SidekickBarView(
                     ellipsize = TextUtils.TruncateAt.END
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                     typeface = if (pill.isHighlighted) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                    setTextColor(if (pill.isHighlighted) p.textHighlight else p.textPrimary)
+                    setTextColor(
+                        when {
+                            pill.isHighlighted -> p.textHighlight
+                            pill.isLiteral -> p.textSecondary
+                            else -> p.textPrimary
+                        }
+                    )
                     background = if (pill.isHighlighted) {
                         roundedRect(p.pillHighlightBg, dp(10).toFloat(), p.pillHighlightStroke, dp(1))
                     } else {
@@ -285,7 +312,8 @@ class SidekickBarView(
                     }
                     setPadding(dp(8), dp(4), dp(8), dp(4))
                     layoutParams = LayoutParams(0, dp(34), 1f).apply {
-                        marginEnd = dp(5)
+                        marginStart = dp(2)
+                        marginEnd = dp(2)
                     }
                     setOnClickListener { onPickSuggestion(pill) }
                 }
