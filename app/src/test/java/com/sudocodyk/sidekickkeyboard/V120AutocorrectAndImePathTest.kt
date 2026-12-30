@@ -277,11 +277,11 @@ class V120AutocorrectAndImePathTest {
         assertTrue("Left slot must be quoted literal", sug.pills[0].label == "\"rhat\"" && sug.pills[0].isLiteral)
         assertTrue("Middle slot must be highlighted correction", sug.pills[1].label == "that" && sug.pills[1].isHighlighted)
 
-        // Tap quoted literal word -> keeps "rhat" and learns it
+        // Tap quoted literal word -> keeps "rhat" this time, but a common typo is not learned yet
         controller.onPickSuggestion(ic, sug.pills[0])
         assertEquals("rhat ", ic.text)
-        assertTrue(learned.contains("rhat"))
-        assertTrue(freshDict.isPersonalWord("rhat"))
+        assertTrue(learned.none { it.equals("rhat", true) })
+        assertTrue(!freshDict.isPersonalWord("rhat"))
     }
 
     @Test

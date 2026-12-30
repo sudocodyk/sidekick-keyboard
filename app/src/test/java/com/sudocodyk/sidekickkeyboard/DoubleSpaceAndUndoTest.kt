@@ -146,16 +146,16 @@ class DoubleSpaceAndUndoTest {
         controller.onSpace(port)
         assertEquals("See qwerty ", port.fullText)
 
-        // Backspace immediately reverts to "qwerrty " and learns it
+        // One Backspace reverts to "qwerrty " but does not learn it yet
         assertTrue(controller.onBackspace(port))
         assertEquals("See qwerrty ", port.fullText)
-        assertTrue(learned.contains("qwerrty"))
+        assertTrue("one undo must not learn", learned.none { it.equals("qwerrty", true) })
 
-        // Typing "qwerrty" again is now preserved without autocorrect
+        // Typing it again is corrected again, because one undo did not learn it.
         nowMs += 800L
         typeWord("qwerrty")
         controller.onSpace(port)
-        assertEquals("See qwerrty qwerrty ", port.fullText)
+        assertEquals("See qwerrty qwerty ", port.fullText)
     }
 
     @Test

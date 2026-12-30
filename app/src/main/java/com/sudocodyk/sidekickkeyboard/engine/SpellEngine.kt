@@ -179,6 +179,12 @@ class SpellEngine(
             return buildPillsForValid(rawWord, emptyList())
         }
 
+        // A capitalized word after another word is usually a name (Athos, Aramis).
+        // Leave it alone. Sentence-start capitals have no previous word and still correct.
+        if (previousWord != null && rawWord.length >= 2 && rawWord[0].isUpperCase() && rawWord.drop(1).all { !it.isUpperCase() }) {
+            return buildPillsForValid(rawWord, emptyList())
+        }
+
         // 3a. Explicit common & phonetic misspellings & run-together phrase splits (for non-valid words).
         val override = COMMON_MISSPELLINGS[lower] ?: PHRASE_SPLITS[lower]
         if (override != null && !EVERYDAY_WHITELIST.contains(lower)) {
@@ -338,9 +344,10 @@ class SpellEngine(
 
         // 8. Conservative general two-word split fallback for unknown words >= 6 chars
         // when no eligible single-word typo correction matched.
-        if (lower.length >= 6) {
+        val capitalized = rawWord.isNotEmpty() && rawWord[0].isUpperCase()
+        if (lower.length >= 6 && !capitalized) {
             val split = findTwoWordSplit(lower)
-            if (split != null) {
+            if (split != null && scored.none { it.weighted <= 1.2 }) {
                 val cased = applyCasing(rawWord, split)
                 val rest = scored.take(2).map { applyCasing(rawWord, it.word) }
                 return buildPills(rawWord, cased, autocorrectEnabled, rest)
@@ -538,6 +545,22 @@ class SpellEngine(
             }
         }
 
+        // Two adjacent-key substitutions in one word (sloppy / drunk typing), length >= 5.
+        if (query.length >= 5) {
+            for (i in query.indices) {
+                for (j in i + 1 until query.length) {
+                    for (ni in 'a'..'z') {
+                        if (ni == query[i] || !QwertyLayout.areAdjacentKeys(query[i], ni)) continue
+                        for (nj in 'a'..'z') {
+                            if (nj == query[j] || !QwertyLayout.areAdjacentKeys(query[j], nj)) continue
+                            val alt = query.substring(0, i) + ni + query.substring(i + 1, j) + nj + query.substring(j + 1)
+                            wordToIndex[alt]?.let { candidateIndices.add(it) }
+                        }
+                    }
+                }
+            }
+        }
+
         // Fast transposition + 1-edit lookup for 6+ letter words (e.g. euqilment -> equipment, qysetions -> questions)
         if (query.length >= 6) {
             for (i in 0 until query.length - 1) {
@@ -709,7 +732,7 @@ class SpellEngine(
 
         private val EXPRESSIVE_BASES: Set<String> = setOf(
             "so", "no", "yes", "oh", "hey", "hi", "yo", "ah", "um", "uh", "aw", "ow", "ew",
-            "hm", "mm", "ok", "yay", "bye", "wow", "whoa", "woah", "lol", "haha", "bro",
+            "hm", "mm", "ok", "yay", "bye", "wow", "whoa", "woah", "lol", "margs", "haha", "bro",
             "bruh", "sis", "pls", "plz", "ya", "yea", "yeah", "nah", "ugh", "oof", "hmm",
             "aww", "ooh", "boo", "woo", "shh", "grr", "mwah", "hee", "heh", "meh", "why",
             "way", "rawr", "wah",

@@ -76,15 +76,20 @@ class TypingSessionController(
     }
 
     /**
-     * Handles Android's InputMethodService.onUpdateSelection safely across EditText, Flutter
-     * (BlueBubbles), Jetpack Compose, React Native, and WebView editors.
+     * Handles Android's InputMethodService.onUpdateSelection.
      *
-     * Many modern editors emit candidatesStart=-1, candidatesEnd=-1 (dropping the composing span)
-     * or lag by one character during fast physical QWERTY typing. Instead of blindly wiping
-     * [composing], we verify whether the text before cursor still ends with [composing] and
-     * seamlessly fall back to non-composing replacement if the editor dropped the span.
+     * v1.2.0 hardening: words are typed as plain committed text (no composing span), so a
+     * selection update can never cause duplicated or dropped characters by itself. The tracked
+     * word is only forgotten when the cursor clearly left it:
+     *  - a range selection, or
+     *  - the readable text before the cursor does not end with the tracked word (or a prefix of
+     *    it, which covers updates that arrive 1-3 keystrokes late), or
+     *  - the field was cleared (cursor at 0 and nothing before it).
+     * If the editor returns nothing from getTextBeforeCursor and the cursor is not at 0, the
+     * update is treated as unreadable and the tracked word is kept; commit-time verification
+     * still prevents any destructive edit.
      *
-     * @return true if an actual external cursor move occurred and composing was cleared.
+     * @return true if the tracked word was dropped because the cursor left it.
      */
     fun onSelectionChanged(
         port: TextPort,
@@ -96,64 +101,38 @@ class TypingSessionController(
         candidatesEnd: Int,
     ): Boolean {
         if (composing.isEmpty()) return false
-
-        // User selected a range of text -> external action.
         if (newSelStart != newSelEnd) {
             onCursorMovedExternally()
             return true
         }
-
         val current = composing.toString()
-
-        // Editor reports an active composing span.
-        if (candidatesStart >= 0 && candidatesEnd >= 0) {
-            if (newSelStart == candidatesEnd) {
-                editorComposingActive = true
-                return false
+        val before = port.getTextBeforeCursor(current.length).toString()
+        if (before.isEmpty()) {
+            if (newSelStart == 0 && oldSelStart > 0) {
+                onCursorMovedExternally()
+                return true
             }
-            val before = port.getTextBeforeCursor(current.length + 1).toString()
-            if (before.endsWith(current) || (current.length > 1 && before.endsWith(current.dropLast(1)))) {
-                return false
-            }
-            onCursorMovedExternally()
-            return true
-        }
-
-        // Editor reported candidatesStart=-1, candidatesEnd=-1 (dropped composing span or doesn't report it).
-        val before = port.getTextBeforeCursor(current.length + 1).toString()
-        if (before.endsWith(current)) {
-            editorComposingActive = false
             return false
         }
-        if (current.length > 1 && before.endsWith(current.dropLast(1))) {
-            editorComposingActive = false
-            return false
-        }
-        // Broken/null getTextBeforeCursor while cursor simply advanced by 0 or 1 char during typing.
-        if (before.isEmpty() && newSelStart > 0 && (newSelStart == oldSelStart || newSelStart == oldSelStart + 1)) {
-            editorComposingActive = false
-            return false
-        }
-
+        if (endsWithTrackedOrLatePrefix(before, current)) return false
         onCursorMovedExternally()
         return true
     }
 
-    fun finishComposingForExternalAction(port: TextPort) {
-        if (composing.isNotEmpty()) {
-            val typed = composing.toString()
-            val hadSpan = editorComposingActive
-            composing.clear()
-            editorComposingActive = false
-            composingWasAutoCapped = false
-            if (hadSpan) {
-                port.commitText(typed)
-            } else {
-                port.finishComposingText()
-            }
-        } else {
-            port.finishComposingText()
+    private fun endsWithTrackedOrLatePrefix(before: String, current: String): Boolean {
+        if (before.endsWith(current)) return true
+        // Late selection update: the editor snapshot may predate the last few keystrokes.
+        for (drop in 1..minOf(MAX_SELECTION_LAG, current.length - 1)) {
+            if (before.endsWith(current.dropLast(drop))) return true
         }
+        return false
+    }
+
+    fun finishComposingForExternalAction(port: TextPort) {
+        // Words are already committed plain text; nothing to rewrite.
+        composing.clear()
+        composingWasAutoCapped = false
+        port.finishComposingText()
         lastSpaceAtMs = 0L
         lastSpaceEligibleForDoubleSpace = false
         undoState = null
@@ -167,23 +146,18 @@ class TypingSessionController(
 
         val autoCap = shouldAutoCapChar(port, rawChar, shiftHeld)
         val ch = if (autoCap) rawChar.uppercaseChar() else rawChar
-        val startingWord = composing.isEmpty()
-        if (startingWord) {
+        if (composing.isEmpty()) {
             composingWasAutoCapped = autoCap
         }
 
+        // Plain committed text: never a composing span, so editors that drop or delay spans
+        // cannot cause duplicated or lost characters.
+        // Track the character BEFORE committing: the editor may report the selection change
+        // synchronously from inside commitText.
+        if (inputPolicy.allowSuggestions) composing.append(ch)
+        port.commitText(ch.toString())
         if (!inputPolicy.allowSuggestions) {
-            port.commitText(ch.toString())
             return
-        }
-
-        composing.append(ch)
-        if (startingWord || editorComposingActive) {
-            editorComposingActive = true
-            port.setComposingText(composing.toString())
-        } else {
-            // Editor dropped composing span (e.g. Flutter/Compose); append without duplicating.
-            port.commitText(ch.toString())
         }
         refreshSuggestions(port)
     }
@@ -199,18 +173,31 @@ class TypingSessionController(
         }
     }
 
-    private fun commitReplacement(port: TextPort, typed: String, replacement: String) {
-        val hadSpan = editorComposingActive
-        editorComposingActive = false
-        if (hadSpan) {
+    /**
+     * Replaces the just-typed [typed] word (plain committed text) with [replacement].
+     * Destructive only when the text before the cursor is verified to end with [typed].
+     * If it cannot be verified, nothing is deleted or inserted.
+     */
+    private fun commitReplacement(port: TextPort, typed: String, replacement: String): Boolean {
+        if (typed.isEmpty()) {
             port.commitText(replacement)
-        } else if (replacement.startsWith(typed)) {
-            val suffix = replacement.substring(typed.length)
-            if (suffix.isNotEmpty()) port.commitText(suffix)
-        } else {
-            if (typed.isNotEmpty()) port.deleteSurroundingText(typed.length, 0)
-            port.commitText(replacement)
+            return true
         }
+        val before = port.getTextBeforeCursor(typed.length).toString()
+        if (before == typed) {
+            if (replacement != typed) {
+                port.deleteSurroundingText(typed.length, 0)
+                port.commitText(replacement)
+            }
+            return true
+        }
+        // Text before the cursor could not be verified (unreadable, stale, or moved).
+        // Do nothing destructive and do not insert anything: correctness over correction.
+        return replacement == typed
+    }
+
+    private fun commitTrailing(port: TextPort, trailing: String) {
+        if (trailing.isNotEmpty()) port.commitText(trailing)
     }
 
     private fun maybeApplyContextPhraseFix(
@@ -220,8 +207,26 @@ class TypingSessionController(
         trailing: String,
     ): UndoState.Autocorrect? {
         if (prevWord.isNullOrEmpty() || !settings.autocorrectOnSpace || !inputPolicy.allowAutocorrect) return null
-        val replacementPrev = CONTEXT_PHRASE_FIXES[prevWord.lowercase() to finalWord.lowercase()] ?: return null
-        val fixedPrev = SpellEngine.applyCasing(prevWord, replacementPrev)
+        val key = prevWord.lowercase() to finalWord.lowercase()
+        val replacementPrev = CONTEXT_PHRASE_FIXES[key]
+        val replacementCur = CONTEXT_CURRENT_FIXES[key]
+        if (replacementPrev == null && replacementCur == null) return null
+        if (replacementCur != null) {
+            val fixedCur = SpellEngine.applyCasing(finalWord, replacementCur)
+            if (fixedCur == finalWord) return null
+            val oldPhrase = "$prevWord $finalWord$trailing"
+            val before = port.getTextBeforeCursor(oldPhrase.length).toString()
+            if (before != oldPhrase) return null
+            val newPhrase = "$prevWord $fixedCur$trailing"
+            port.deleteSurroundingText(oldPhrase.length, 0)
+            port.commitText(newPhrase)
+            return UndoState.Autocorrect(
+                originalTyped = "$prevWord $finalWord",
+                committedWord = "$prevWord $fixedCur",
+                trailing = trailing,
+            )
+        }
+        val fixedPrev = SpellEngine.applyCasing(prevWord, replacementPrev!!)
         if (fixedPrev == prevWord) return null
         val oldPhrase = "$prevWord $finalWord$trailing"
         val before = port.getTextBeforeCursor(oldPhrase.length).toString()
@@ -250,8 +255,9 @@ class TypingSessionController(
                 textShortcutStore?.lookup(typed)
             } else null
             if (shortcutExpansion != null) {
-                commitReplacement(port, typed, "$shortcutExpansion ")
-                undoState = UndoState.TextShortcut(
+                val applied = commitReplacement(port, typed, shortcutExpansion)
+                commitTrailing(port, " ")
+                undoState = if (!applied) null else UndoState.TextShortcut(
                     originalTyped = typed,
                     expansion = shortcutExpansion,
                     trailing = " ",
@@ -270,9 +276,10 @@ class TypingSessionController(
                 suggestion.willAutocorrect
 
             val finalWord = if (useAutocorrect) suggestion.primary else typed
-            commitReplacement(port, typed, "$finalWord ")
+            val applied = commitReplacement(port, typed, finalWord)
+            commitTrailing(port, " ")
 
-            if (useAutocorrect && finalWord != typed) {
+            if (applied && useAutocorrect && finalWord != typed) {
                 undoState = UndoState.Autocorrect(
                     originalTyped = typed,
                     committedWord = finalWord,
@@ -358,11 +365,9 @@ class TypingSessionController(
                 if (before == expected) {
                     port.deleteSurroundingText(expected.length, 0)
                     port.commitText(undo.originalTyped + undo.trailing)
-                    // Learn ONLY single-word deliberate rejections.
+                    // One Backspace only restores this time. It never learns by itself.
                     if (' ' !in undo.originalTyped) {
-                        spellEngine.addPersonalWord(undo.originalTyped)
-                        personalDictionary?.clearCandidate(undo.originalTyped)
-                        onLearnPersonalWord(undo.originalTyped)
+                        noteRejection(undo.originalTyped, deliberateTap = false)
                     }
                     currentSuggestions = null
                     onSuggestionsChanged(null)
@@ -373,24 +378,23 @@ class TypingSessionController(
         }
 
         if (composing.isNotEmpty()) {
+            val beforeDelete = composing.toString()
             composing.deleteCharAt(composing.length - 1)
-            if (composing.isEmpty()) {
-                val hadSpan = editorComposingActive
-                editorComposingActive = false
+            val before = port.getTextBeforeCursor(beforeDelete.length).toString()
+            if (before.isNotEmpty() && before != beforeDelete) {
+                // Cursor is not where the tracked word is; don't delete anything here.
+                composing.clear()
                 composingWasAutoCapped = false
-                if (hadSpan) {
-                    port.commitText("")
-                } else {
-                    port.deleteSurroundingText(1, 0)
-                }
+                currentSuggestions = null
+                onSuggestionsChanged(null)
+                return false
+            }
+            port.deleteSurroundingText(1, 0)
+            if (composing.isEmpty()) {
+                composingWasAutoCapped = false
                 currentSuggestions = null
                 onSuggestionsChanged(null)
             } else {
-                if (editorComposingActive) {
-                    port.setComposingText(composing.toString())
-                } else {
-                    port.deleteSurroundingText(1, 0)
-                }
                 refreshSuggestions(port)
             }
             return true
@@ -401,6 +405,35 @@ class TypingSessionController(
             onSuggestionsChanged(null)
         }
         return false
+    }
+
+
+    private val rejectionCounts = HashMap<String, Int>()
+
+    /**
+     * Records a rejection of an autocorrection.
+     * - Backspace undo restores the typed word but does not learn on the first undo.
+     * - A quoted-literal tap learns an ordinary unknown word immediately.
+     * - Obvious common typos need repeated deliberate rejections (3) before they are learned,
+     *   so one accidental Backspace cannot permanently keep "rhat" or "ans".
+     */
+    private fun noteRejection(word: String, deliberateTap: Boolean) {
+        val lower = word.lowercase()
+        if (lower.isEmpty() || spellEngine.isKnownWord(lower)) return
+        val obvious = LearnedTypoFilter.isObviousTypo(spellEngine, lower)
+        val next = (rejectionCounts[lower] ?: 0) + 1
+        rejectionCounts[lower] = next
+        val needed = when {
+            obvious -> 3
+            deliberateTap -> 1
+            else -> 2
+        }
+        if (next >= needed) {
+            spellEngine.addPersonalWord(word)
+            personalDictionary?.clearCandidate(word)
+            onLearnPersonalWord(word)
+            rejectionCounts.remove(lower)
+        }
     }
 
     fun onPunctuationOrSymbol(port: TextPort, ch: Char) {
@@ -421,11 +454,12 @@ class TypingSessionController(
             val finalWord = if (useAutocorrect) suggestion.primary else typed
             composing.clear()
             composingWasAutoCapped = false
-            commitReplacement(port, typed, "$finalWord$ch")
+            val applied = commitReplacement(port, typed, finalWord)
+            commitTrailing(port, ch.toString())
             currentSuggestions = null
             onSuggestionsChanged(null)
 
-            if (useAutocorrect && finalWord != typed) {
+            if (applied && useAutocorrect && finalWord != typed) {
                 undoState = UndoState.Autocorrect(
                     originalTyped = typed,
                     committedWord = finalWord,
@@ -480,13 +514,14 @@ class TypingSessionController(
         val typed = composing.toString()
         composing.clear()
         composingWasAutoCapped = false
-        commitReplacement(port, typed, "${pill.commitText} ")
+        commitReplacement(port, typed, pill.commitText)
+        commitTrailing(port, " ")
 
-        // Deliberate rejection of autocorrect by tapping the quoted literal word -> learn it.
+        // Tapping the quoted literal word is a deliberate rejection.
+        // Ordinary unknown words are learned on that tap. Common obvious typos (rhat, ans)
+        // are learned only after repeated deliberate rejections.
         if (pill.isLiteral && typed.isNotEmpty() && !spellEngine.isKnownWord(typed)) {
-            spellEngine.addPersonalWord(typed)
-            personalDictionary?.clearCandidate(typed)
-            onLearnPersonalWord(typed)
+            noteRejection(typed, deliberateTap = true)
         }
 
         undoState = null
@@ -608,6 +643,7 @@ class TypingSessionController(
 
     companion object {
         const val DOUBLE_SPACE_WINDOW_MS = 650L
+        const val MAX_SELECTION_LAG = 3
         private val AUTO_COMMIT_PUNCTUATION = setOf('.', ',', '!', '?', ';', ':')
 
         private val ABBREVIATIONS = setOf(
@@ -626,6 +662,11 @@ class TypingSessionController(
             ("lighting" to "bolts") to "lightning",
             ("lighting" to "strike") to "lightning",
             ("lighting" to "strikes") to "lightning",
+        )
+
+        /** Fixes the word just typed when the previous word makes the intent clear. "ip" alone is left alone. */
+        private val CONTEXT_CURRENT_FIXES: Map<Pair<String, String>, String> = mapOf(
+            ("pop" to "ip") to "up",
         )
 
         fun isDoubleSpacePrecedingChar(c: Char): Boolean =

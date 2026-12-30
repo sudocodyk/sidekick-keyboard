@@ -3,6 +3,8 @@ package com.sudocodyk.sidekickkeyboard.prefs
 import android.content.Context
 import android.content.SharedPreferences
 import com.sudocodyk.sidekickkeyboard.engine.EmojiCatalog
+import com.sudocodyk.sidekickkeyboard.engine.LearnedTypoFilter
+import com.sudocodyk.sidekickkeyboard.engine.SpellEngine
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardSettings
 import com.sudocodyk.sidekickkeyboard.engine.KeyboardTheme
 import com.sudocodyk.sidekickkeyboard.engine.PersonalDictionary
@@ -10,15 +12,30 @@ import com.sudocodyk.sidekickkeyboard.engine.TextShortcut
 import com.sudocodyk.sidekickkeyboard.engine.TextShortcutStore
 
 class PreferencesStore(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun loadSettings(): KeyboardSettings = KeyboardSettings(
+    fun loadSettings(): KeyboardSettings {
+        migrateThemeToNeutralOnce()
+        return loadSettingsAfterThemeMigration()
+    }
+
+    /** One-time switch of existing installs onto the plain Neutral theme. Later choices are kept. */
+    private fun migrateThemeToNeutralOnce() {
+        if (prefs.getBoolean(KEY_NEUTRAL_THEME_MIGRATION, false)) return
+        prefs.edit()
+            .putString(KEY_THEME, KeyboardTheme.NEUTRAL.id)
+            .putBoolean(KEY_NEUTRAL_THEME_MIGRATION, true)
+            .apply()
+    }
+
+    private fun loadSettingsAfterThemeMigration(): KeyboardSettings = KeyboardSettings(
         doubleSpacePeriod = prefs.getBoolean(KEY_DOUBLE_SPACE, true),
         autocorrectOnSpace = prefs.getBoolean(KEY_AUTOCORRECT, true),
         autoCapitalize = prefs.getBoolean(KEY_AUTO_CAP, true),
         smartContractions = prefs.getBoolean(KEY_SMART_CONTRACTIONS, true),
-        theme = KeyboardTheme.fromId(prefs.getString(KEY_THEME, KeyboardTheme.SIDEKICK_DISNEY.id)),
+        theme = KeyboardTheme.fromId(prefs.getString(KEY_THEME, KeyboardTheme.NEUTRAL.id)),
     )
 
     fun saveSettings(settings: KeyboardSettings) {
@@ -31,8 +48,34 @@ class PreferencesStore(context: Context) {
             .apply()
     }
 
-    fun loadPersonalWords(): Set<String> =
-        prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet())?.toSet() ?: emptySet()
+    fun loadPersonalWords(): Set<String> {
+        migrateLearnedTyposIfNeeded()
+        return prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet())?.toSet() ?: emptySet()
+    }
+
+    /**
+     * One-time v1.2.0 migration. Drops saved personal words that are obvious typos
+     * (for example "rhat" learned by v1.1.0), and drops pending auto-learn counts for
+     * the same kind of word. Capitalized names and words the engine does not correct stay.
+     */
+    private fun migrateLearnedTyposIfNeeded() {
+        if (prefs.getBoolean(KEY_LEARNED_TYPO_MIGRATION, false)) return
+        val engine = try {
+            appContext.assets.open("en_words.tsv").use { SpellEngine.loadFromStream(it) }
+        } catch (_: Exception) {
+            return
+        }
+        val saved = prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet())?.toSet() ?: emptySet()
+        val (kept, _) = LearnedTypoFilter.migrate(saved, engine)
+        val (counts, casing) = PersonalDictionary.decodeState(prefs.getString(KEY_AUTO_LEARN_STATE, null))
+        val keptCounts = counts.filterKeys { !LearnedTypoFilter.isObviousTypo(engine, it) }
+        val keptCasing = casing.filterKeys { it in keptCounts }
+        prefs.edit()
+            .putStringSet(KEY_PERSONAL_WORDS, kept)
+            .putString(KEY_AUTO_LEARN_STATE, PersonalDictionary.encodeState(keptCounts, keptCasing))
+            .putBoolean(KEY_LEARNED_TYPO_MIGRATION, true)
+            .apply()
+    }
 
     fun addPersonalWord(word: String): Set<String> {
         val clean = word.trim()
@@ -117,8 +160,10 @@ class PreferencesStore(context: Context) {
         private const val KEY_AUTO_CAP = "auto_capitalize"
         private const val KEY_SMART_CONTRACTIONS = "smart_contractions"
         private const val KEY_THEME = "keyboard_theme"
+        private const val KEY_NEUTRAL_THEME_MIGRATION = "neutral_theme_migration_v120"
         private const val KEY_PERSONAL_WORDS = "personal_words"
         private const val KEY_AUTO_LEARN_STATE = "auto_learn_state"
+        private const val KEY_LEARNED_TYPO_MIGRATION = "learned_typo_migration_v120"
         private const val KEY_TEXT_SHORTCUTS = "text_shortcuts"
         private const val KEY_SHORTCUTS_SEEDED = "text_shortcuts_seeded"
         private const val KEY_RECENT_EMOJIS = "recent_emojis"

@@ -214,10 +214,10 @@ class SmartAutocorrectTest {
 
         assertTrue(controller.onBackspace(port))
         assertEquals("see teh ", port.fullText)
-        assertTrue(learned.contains("teh"))
+        assertTrue("one undo must not learn an obvious typo", learned.none { it.equals("teh", true) })
 
         type(controller, port, "teh"); controller.onSpace(port)
-        assertEquals("see teh teh ", port.fullText)
+        assertEquals("see teh the ", port.fullText)
     }
 
     @Test
@@ -234,7 +234,7 @@ class SmartAutocorrectTest {
         assertEquals("ok im ", port.fullText)
 
         type(controller, port, "im"); controller.onSpace(port)
-        assertEquals("ok im im ", port.fullText)
+        assertEquals("ok im I'm ", port.fullText)
     }
 
     @Test
@@ -251,9 +251,9 @@ class SmartAutocorrectTest {
         assertEquals("recieve", literal.commitText)
         controller.onPickSuggestion(port, literal)
         assertEquals("go recieve ", port.fullText)
-        assertTrue(learned.contains("recieve"))
+        assertTrue("one tap must not learn a common misspelling", learned.none { it.equals("recieve", true) })
 
         type(controller, port, "recieve"); controller.onSpace(port)
-        assertEquals("go recieve recieve ", port.fullText)
+        assertEquals("go recieve receive ", port.fullText)
     }
 }

@@ -89,6 +89,16 @@ private data class UiColors(
 )
 
 private fun uiColorsFor(theme: KeyboardTheme): UiColors = when (theme) {
+    KeyboardTheme.NEUTRAL -> UiColors(
+        bg = Color(0xFF1C1C1E),
+        cardBg = Color(0xFF2C2C2E),
+        cardBorder = Color(0xFF3A3A3C),
+        accent = Color(0xFFE5E5EA),
+        onAccent = Color(0xFF1C1C1E),
+        textPrimary = Color(0xFFF2F2F7),
+        textSecondary = Color(0xFFAEAEB2),
+        success = Color(0xFFD1D1D6),
+    )
     KeyboardTheme.SIDEKICK_DISNEY -> UiColors(
         bg = Color(0xFF131B3E),
         cardBg = Color(0xFF1B2654),

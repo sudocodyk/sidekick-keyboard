@@ -69,9 +69,10 @@ class SidekickBarView(
         val keyBg: Int,
         val keyPressedBg: Int,
         val actionKeyBg: Int,
+        val flat: Boolean = false,
     )
 
-    private var theme: KeyboardTheme = KeyboardTheme.SIDEKICK_DISNEY
+    private var theme: KeyboardTheme = KeyboardTheme.NEUTRAL
     private var drawerMode: DrawerMode = DrawerMode.NONE
     private var activeEmojiCategoryId: String? = null
     private var currentSuggestions: SuggestionResult? = null
@@ -102,8 +103,8 @@ class SidekickBarView(
         mainRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(46))
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(42))
+            setPadding(dp(6), dp(3), dp(6), dp(3))
         }
 
         leftContentContainer = LinearLayout(context).apply {
@@ -296,8 +297,8 @@ class SidekickBarView(
                     gravity = Gravity.CENTER
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                    typeface = if (pill.isHighlighted) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.DEFAULT
                     setTextColor(
                         when {
                             pill.isHighlighted -> p.textHighlight
@@ -306,7 +307,10 @@ class SidekickBarView(
                         }
                     )
                     background = if (pill.isHighlighted) {
-                        roundedRect(p.pillHighlightBg, dp(10).toFloat(), p.pillHighlightStroke, dp(1))
+                        if (p.flat) roundedRect(p.pillHighlightBg, dp(8).toFloat())
+                        else roundedRect(p.pillHighlightBg, dp(8).toFloat(), p.pillHighlightStroke, dp(1))
+                    } else if (p.flat) {
+                        null
                     } else {
                         roundedRect(p.pillBg, dp(10).toFloat())
                     }
@@ -359,8 +363,8 @@ class SidekickBarView(
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT
             setTextColor(p.textHighlight)
             setPadding(dp(8), 0, dp(2), 0)
             layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
@@ -694,7 +698,7 @@ class SidekickBarView(
                     gravity = Gravity.CENTER_VERTICAL
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setTextColor(p.textPrimary)
                     background = roundedRect(p.keyBg, dp(8).toFloat())
                     setPadding(dp(12), 0, dp(12), 0)
@@ -815,6 +819,23 @@ class SidekickBarView(
     }
 
     private fun palette(): Palette = when (theme) {
+        KeyboardTheme.NEUTRAL -> Palette(
+            barBg = Color.parseColor("#1C1C1E"),
+            topHairline = Color.parseColor("#3A3A3C"),
+            pillBg = Color.TRANSPARENT,
+            pillHighlightBg = Color.parseColor("#3A3A3C"),
+            pillHighlightStroke = Color.TRANSPARENT,
+            textPrimary = Color.parseColor("#F2F2F7"),
+            textHighlight = Color.parseColor("#FFFFFF"),
+            textSecondary = Color.parseColor("#AEAEB2"),
+            badgeBg = Color.parseColor("#3A3A3C"),
+            badgeText = Color.parseColor("#F2F2F7"),
+            drawerBg = Color.parseColor("#1C1C1E"),
+            keyBg = Color.parseColor("#2C2C2E"),
+            keyPressedBg = Color.parseColor("#48484A"),
+            actionKeyBg = Color.parseColor("#2C2C2E"),
+            flat = true,
+        )
         KeyboardTheme.SIDEKICK_DISNEY -> Palette(
             barBg = Color.parseColor("#1B2654"),
             topHairline = Color.parseColor("#E8C15A"),
