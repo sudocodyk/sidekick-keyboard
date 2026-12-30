@@ -68,6 +68,12 @@ class PreferencesStore(context: Context) {
 
     private fun migrateLearnedTyposIfNeeded(preloaded: SpellEngine? = null): Unit = synchronized(MIGRATION_LOCK) {
         if (prefs.getBoolean(KEY_LEARNED_TYPO_MIGRATION, false)) return
+        val existingWords = prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet()) ?: emptySet()
+        val existingCounts = PersonalDictionary.decodeState(prefs.getString(KEY_AUTO_LEARN_STATE, null)).first
+        if (existingWords.isEmpty() && existingCounts.isEmpty()) {
+            prefs.edit().putBoolean(KEY_LEARNED_TYPO_MIGRATION, true).apply()
+            return
+        }
         val engine = try {
             preloaded ?: appContext.assets.open("en_words.tsv").use { SpellEngine.loadFromStream(it) }
         } catch (_: Exception) {

@@ -543,6 +543,9 @@ class SpellEngine(
         bigramPredictor: BigramPredictor? = null,
         boostOmissions: Boolean = true,
     ): List<Candidate> {
+        // The longest dictionary word is well below this limit. Avoid quadratic work on
+        // unusually long identifiers.
+        if (query.length > 28) return emptyList()
         val candidateIndices = HashSet<Int>(64)
 
         deleteIndex.addTo(query, candidateIndices)
@@ -580,7 +583,7 @@ class SpellEngine(
         }
 
         // Two adjacent-key substitutions in one word (sloppy / drunk typing), length >= 5.
-        if (query.length >= 5) {
+        if (query.length in 5..24) {
             for (i in query.indices) {
                 for (j in i + 1 until query.length) {
                     for (ni in 'a'..'z') {
@@ -825,6 +828,9 @@ class SpellEngine(
         )
 
         val EVERYDAY_WHITELIST: Set<String> = setOf(
+            // Walt Disney World attractions and lands, and familiar app and casual words.
+            "soarin", "soarin'", "suno", "insta", "welp", "lowkey", "fantasmic", "tiana", "tiana's", "pandora", "kilimanjaro", "kali", "tron", "slinky", "aerosmith", "remy", "remy's", "toontown", "tomorrowland", "fantasyland", "adventureland", "frontierland", "zootopia", "muppetvision", "philharmagic", "figment", "illuminations", "magicband", "magicbands", "fastpass", "peoplemover", "lightcycle", "wookiee", "chewbacca", "chewie", "mandalorian", "grogu", "ahsoka", "ronto", "batuu", "ewok", "dumbo", "cinderella", "barnstormer", "tinkerbell", "ratatouille", "gusteau", "pixar", "caballeros", "maharaja", "satuli", "zurg", "na'vi", "boma", "ohana",
+            "www", "net", "edu", "gov", "html", "htm", "css", "jsx", "tsx", "json", "xml", "yaml", "yml", "webp", "svg", "apk", "mp3", "mp4", "txt", "csv", "kts", "exe", "dmg", "gmail", "icloud", "outlook", "hotmail", "protonmail", "github", "youtube", "youtu", "http", "https",
             "gif", "gifs", "png", "jpg", "jpeg", "pdf", "meme", "memes", "selfie", "selfies",
             "irl", "fomo", "dm", "dms", "pov", "iykyk", "ootd", "smh", "ikr", "tldr",
             "wanna", "gonna", "gotta", "kinda", "sorta", "outta", "lemme", "gimme", "dunno",

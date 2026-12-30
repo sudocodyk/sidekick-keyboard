@@ -75,6 +75,7 @@ class PhysicalKeyRouter(
                     consumedKeyCodes.add(key.keyCode)
                     return true
                 }
+                consumedKeyCodes.remove(key.keyCode)
                 return false
             }
             KEYCODE_ENTER, KEYCODE_NUMPAD_ENTER -> {
