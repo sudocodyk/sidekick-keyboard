@@ -151,4 +151,14 @@ class V120HardeningTest {
         c.onPickSuggestion(p, sug.pills.first { it.isLiteral })
         assertTrue("third deliberate tap should learn obvious typo", e.isPersonalWord("rhat"))
     }
+
+    @Test
+    fun expandedCoverageFixesJutsAndLetMeAndPreservesCasualWords() {
+        val e = engine()
+        val c = TypingSessionController(e)
+        c.settings = KeyboardSettings(autoCapitalize = false)
+        val p = Port()
+        type(c, p, "juts letme gif margs goin ")
+        assertEquals("just let me gif margs goin ", p.sb.toString())
+    }
 }

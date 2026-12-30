@@ -1,7 +1,10 @@
 package com.sudocodyk.sidekickkeyboard.ime
 
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -796,10 +799,53 @@ class SidekickBarView(
         return grid
     }
 
+    private inner class ActionButton(private val label: String) : TextView(context) {
+        private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val iconRect = RectF()
+        var monochromeIcon: Boolean = false
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        override fun onDraw(canvas: Canvas) {
+            if (!monochromeIcon) {
+                super.onDraw(canvas)
+                return
+            }
+            val size = dp(18).toFloat()
+            canvas.save()
+            canvas.translate((width - size) / 2f, (height - size) / 2f)
+            canvas.scale(size / 24f, size / 24f)
+            iconPaint.color = currentTextColor
+            iconPaint.strokeWidth = 1.7f
+            if (label == "📋") {
+                iconRect.set(5f, 4f, 19f, 21f)
+                canvas.drawRoundRect(iconRect, 2f, 2f, iconPaint)
+                iconRect.set(9f, 2.5f, 15f, 6f)
+                canvas.drawRoundRect(iconRect, 1f, 1f, iconPaint)
+                canvas.drawLine(8.5f, 11f, 15.5f, 11f, iconPaint)
+                canvas.drawLine(8.5f, 15.5f, 15.5f, 15.5f, iconPaint)
+            } else {
+                canvas.drawCircle(12f, 12f, 9f, iconPaint)
+                canvas.drawPoint(9f, 9.5f, iconPaint)
+                canvas.drawPoint(15f, 9.5f, iconPaint)
+                iconRect.set(7.5f, 7.5f, 16.5f, 16.5f)
+                canvas.drawArc(iconRect, 25f, 130f, false, iconPaint)
+            }
+            canvas.restore()
+        }
+    }
+
     private fun buildActionButton(label: String, onClick: () -> Unit): TextView =
-        TextView(context).apply {
+        ActionButton(label).apply {
             text = label
             gravity = Gravity.CENTER
+            maxLines = 1
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LayoutParams(dp(38), dp(34)).apply {
@@ -810,12 +856,36 @@ class SidekickBarView(
 
     private fun styleToggleButton(btn: TextView, active: Boolean) {
         val p = palette()
-        btn.setTextColor(if (active) p.textHighlight else p.textPrimary)
+        if (btn is ActionButton) {
+            val original = when {
+                btn === clipboardToggleBtn -> "📋"
+                btn === emojiToggleBtn -> "😊"
+                btn === numpadToggleBtn -> "123"
+                else -> "?!#"
+            }
+            val icon = original == "📋" || original == "😊"
+            btn.monochromeIcon = p.flat && icon
+            btn.text = if (btn.monochromeIcon) "" else original
+            setButtonSizing(btn, p.flat, icon)
+        }
+        btn.setTextColor(
+            if (active) p.textHighlight else if (p.flat) p.textSecondary else p.textPrimary
+        )
         btn.background = if (active) {
-            roundedRect(p.pillHighlightBg, dp(9).toFloat(), p.pillHighlightStroke, dp(1))
+            if (p.flat) roundedRect(p.pillHighlightBg, dp(8).toFloat())
+            else roundedRect(p.pillHighlightBg, dp(9).toFloat(), p.pillHighlightStroke, dp(1))
         } else {
             roundedRect(p.pillBg, dp(9).toFloat())
         }
+    }
+
+    private fun setButtonSizing(btn: TextView, flat: Boolean, icon: Boolean) {
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (flat) 12f else 14f)
+        btn.typeface = if (flat) Typeface.DEFAULT else Typeface.DEFAULT_BOLD
+        val lp = btn.layoutParams as LayoutParams
+        lp.width = dp(if (!flat) 38 else if (icon) 28 else 29)
+        lp.marginStart = dp(if (flat) 1 else 4)
+        btn.layoutParams = lp
     }
 
     private fun palette(): Palette = when (theme) {

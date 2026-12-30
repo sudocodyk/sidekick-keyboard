@@ -44,12 +44,12 @@ class SpellEngine(
     entries: List<Pair<String, Long>>,
     initialPersonalWords: Set<String> = emptySet(),
 ) {
-    private val words: Array<String>
-    private val freqs: LongArray
-    private val wordToIndex: HashMap<String, Int>
-    private val deleteIndex: HashMap<String, IntArray>
+    private var words: Array<String>
+    private var freqs: LongArray
+    private var wordToIndex: HashMap<String, Int>
+    private var deleteIndex: DeleteIndex
     private val personalWords: MutableSet<String> = initialPersonalWords.map { it.lowercase() }.toMutableSet()
-    private val commonRankCutoff: Int
+    private var commonRankCutoff: Int
 
     init {
         val sorted = entries.sortedByDescending { it.second }
@@ -60,27 +60,22 @@ class SpellEngine(
 
         commonRankCutoff = minOf(size, COMMON_RANK_LIMIT)
 
-        val tempDeletes = HashMap<String, MutableList<Int>>(size * 5)
         for (idx in 0 until size) {
-            val w = words[idx]
-            wordToIndex[w] = idx
-            if (w.length >= 2) {
-                for (i in w.indices) {
-                    val del = w.removeRange(i, i + 1)
-                    val list = tempDeletes.getOrPut(del) { ArrayList(2) }
-                    if (list.size < 14) {
-                        list.add(idx)
-                    }
-                }
-            }
+            wordToIndex[words[idx]] = idx
         }
-        deleteIndex = HashMap(tempDeletes.size * 2)
-        for ((k, v) in tempDeletes) {
-            deleteIndex[k] = v.toIntArray()
-        }
+        deleteIndex = DeleteIndex(words)
     }
 
     val dictionarySize: Int get() = words.size
+
+    /** Install a dictionary loaded on a background thread. Keeps current personal words. */
+    fun installDictionary(loaded: SpellEngine) {
+        words = loaded.words
+        freqs = loaded.freqs
+        wordToIndex = loaded.wordToIndex
+        deleteIndex = loaded.deleteIndex
+        commonRankCutoff = loaded.commonRankCutoff
+    }
 
     @Synchronized
     fun addPersonalWord(word: String) {
@@ -249,7 +244,7 @@ class SpellEngine(
             return buildPillsForValid(rawWord, emptyList())
         }
 
-        val scored = scoredCandidates(lower, previousWord, bigramPredictor)
+        val scored = scoredCandidates(lower, previousWord, bigramPredictor, boostOmissions = rawWord.none { it.isUpperCase() })
 
         // 5. Plural & possessive protection: if word ends in 's' (not 'ss', len >= 4) and
         // word.dropLast(1) is a known word (epcots, todays, disneys, mickeys, moms, dans),
@@ -265,7 +260,13 @@ class SpellEngine(
                         rankOf(it.word) < 1500 &&
                         frequencyOf(it.word) >= 25L * frequencyOf(stem).coerceAtLeast(1L)
                 }
-                if (topAdj == null) {
+                val topOmit = if (rawWord.none { it.isUpperCase() }) scored.firstOrNull() else null
+                val obviousOmission = topAdj == null && topOmit != null &&
+                    topOmit.edits == 1 && topOmit.word.length == lower.length + 1 &&
+                    isSinglePlausibleTypo(lower, topOmit.word) &&
+                    rankOf(topOmit.word) < 2000 &&
+                    frequencyOf(topOmit.word) >= 10L * frequencyOf(stem).coerceAtLeast(1L)
+                if (topAdj == null && !obviousOmission) {
                     val possessive = rawWord.dropLast(1) + "'s"
                     return buildPillsForValid(rawWord, listOf(possessive))
                 }
@@ -281,10 +282,22 @@ class SpellEngine(
                     val extra = if (base != lower) listOf(applyCasing(rawWord, base)) else emptyList()
                     return buildPillsForValid(rawWord, extra)
                 }
-                val cased = applyCasing(rawWord, base)
-                val alts = scored.filterNot { it.word.equals(base, true) }.take(2).map { applyCasing(rawWord, it.word) }
-                return buildPills(rawWord, cased, cased != rawWord, alts)
+                val top = scored.firstOrNull()
+                val preferTop = rawWord.none { it.isUpperCase() } && top != null &&
+                    top.word != base && top.edits == 1 && top.weighted <= 0.95 &&
+                    isSinglePlausibleTypo(lower, top.word) && rankOf(top.word) < 4000 &&
+                    frequencyOf(top.word) >= 3L * frequencyOf(base).coerceAtLeast(1L)
+                if (!preferTop) {
+                    val cased = applyCasing(rawWord, base)
+                    val alts = scored.filterNot { it.word.equals(base, true) }.take(2).map { applyCasing(rawWord, it.word) }
+                    return buildPills(rawWord, cased, cased != rawWord, alts)
+                }
             }
+        }
+
+        if (lower.length >= 5 && lower.endsWith("in") && rankOf(lower + "g") < 5000 &&
+            rawWord.none { it.isUpperCase() }) {
+            return buildPillsForValid(rawWord, listOf(lower + "g"))
         }
 
         // 7. 1-2 letter words are never hijacked on Space; suggestions may still show.
@@ -295,12 +308,27 @@ class SpellEngine(
 
         if (scored.isNotEmpty()) {
             var best = scored.first()
+            val lowercaseInput = rawWord.none { it.isUpperCase() }
             if (best.edits == 1 && !isAdjacentTransposition(lower, best.word)) {
                 val transposed = scored.firstOrNull {
                     it.edits == 1 && isAdjacentTransposition(lower, it.word) && isCommonWord(it.word) &&
-                        it.score - best.score <= TRANSPOSITION_PREFERENCE
+                        it.score - best.score <= TRANSPOSITION_PREFERENCE &&
+                        (!lowercaseInput || best.word.length <= lower.length ||
+                            frequencyOf(best.word) < 8L * frequencyOf(it.word).coerceAtLeast(1L))
                 }
                 if (transposed != null) best = transposed
+            }
+            // Prefer a far more common word when it is also a plausible single-key typo.
+            if (lowercaseInput && best.edits == 1 && !isAdjacentTransposition(lower, best.word)) {
+                val current = best
+                val dominant = scored.take(8).filter {
+                    it !== current && it.edits == 1 && it.weighted <= 0.95 &&
+                        rankOf(it.word) < 4000 && it.word.length >= 3 &&
+                        isSinglePlausibleTypo(lower, it.word) &&
+                        frequencyOf(it.word) >= 8L * frequencyOf(current.word).coerceAtLeast(1L) &&
+                        it.score - current.score <= 0.35
+                }.maxByOrNull { frequencyOf(it.word) }
+                if (dominant != null) best = dominant
             }
             val others = scored.filter { it !== best }
             val runnerUp = others.firstOrNull()
@@ -312,7 +340,12 @@ class SpellEngine(
                     others.none { it.score - best.score < MARGIN && it.edits == 1 && isAdjacentTransposition(lower, it.word) }) ||
                 (bigramPredictor != null && previousWord != null &&
                     bigramPredictor.bigramRank(previousWord, best.word) >= 0 &&
-                    bigramPredictor.bigramRank(previousWord, runnerUp.word) < 0)
+                    bigramPredictor.bigramRank(previousWord, runnerUp.word) < 0) ||
+                (lowercaseInput && best.edits == 1 && best.weighted <= 0.95 &&
+                    isSinglePlausibleTypo(lower, best.word) &&
+                    rankOf(best.word) < 3000 &&
+                    best.word !in setOf("fuck", "shit", "cum", "cunt", "dick", "cock", "porn", "ass", "bitch") &&
+                    bestFreq >= frequencyOf(runnerUp!!.word))
 
             val eligible = best.word.length >= 3 && if (lower.length <= 4) {
                 val singleEditOk = best.edits == 1 &&
@@ -508,10 +541,11 @@ class SpellEngine(
         query: String,
         previousWord: String? = null,
         bigramPredictor: BigramPredictor? = null,
+        boostOmissions: Boolean = true,
     ): List<Candidate> {
         val candidateIndices = HashSet<Int>(64)
 
-        deleteIndex[query]?.forEach { candidateIndices.add(it) }
+        deleteIndex.addTo(query, candidateIndices)
 
         val deletes1 = HashSet<String>(query.length)
         if (query.length >= 2) {
@@ -519,7 +553,7 @@ class SpellEngine(
                 val d1 = query.removeRange(i, i + 1)
                 deletes1.add(d1)
                 wordToIndex[d1]?.let { candidateIndices.add(it) }
-                deleteIndex[d1]?.forEach { candidateIndices.add(it) }
+                deleteIndex.addTo(d1, candidateIndices)
             }
         }
 
@@ -528,7 +562,7 @@ class SpellEngine(
                 for (j in d1.indices) {
                     val d2 = d1.removeRange(j, j + 1)
                     wordToIndex[d2]?.let { candidateIndices.add(it) }
-                    deleteIndex[d2]?.forEach { candidateIndices.add(it) }
+                    deleteIndex.addTo(d2, candidateIndices)
                 }
             }
             // Fast O(1) check for doubled-letter adjacent-key slips (e.g. gppd/giid -> good, lppk -> look, nwwd -> need)
@@ -567,11 +601,11 @@ class SpellEngine(
                 if (query[i] == query[i + 1]) continue
                 val swapped = query.substring(0, i) + query[i + 1] + query[i] + query.substring(i + 2)
                 wordToIndex[swapped]?.let { candidateIndices.add(it) }
-                deleteIndex[swapped]?.forEach { candidateIndices.add(it) }
+                deleteIndex.addTo(swapped, candidateIndices)
                 for (k in swapped.indices) {
                     val sd1 = swapped.removeRange(k, k + 1)
                     wordToIndex[sd1]?.let { candidateIndices.add(it) }
-                    deleteIndex[sd1]?.forEach { candidateIndices.add(it) }
+                    deleteIndex.addTo(sd1, candidateIndices)
                 }
             }
         }
@@ -597,7 +631,9 @@ class SpellEngine(
                 QwertyLayout.areAdjacentKeys(query[0], cand[0]) -> 0.06
                 else -> 0.22
             }
-            val freqBonus = ln(freqs[idx].coerceAtLeast(1L).toDouble()) * 0.125
+            val omissionBonus = if (boostOmissions && query.length >= 4 && cand.length == query.length + 1 &&
+                edits == 1 && query[0] == cand[0]) 0.18 else 0.0
+            val freqBonus = ln(freqs[idx].coerceAtLeast(1L).toDouble()) * 0.125 + omissionBonus
             val contextRank = bigramPredictor?.bigramRank(previousWord, cand) ?: -1
             val contextBonus = when {
                 contextRank == 0 -> 0.55
@@ -789,6 +825,10 @@ class SpellEngine(
         )
 
         val EVERYDAY_WHITELIST: Set<String> = setOf(
+            "gif", "gifs", "png", "jpg", "jpeg", "pdf", "meme", "memes", "selfie", "selfies",
+            "irl", "fomo", "dm", "dms", "pov", "iykyk", "ootd", "smh", "ikr", "tldr",
+            "wanna", "gonna", "gotta", "kinda", "sorta", "outta", "lemme", "gimme", "dunno",
+            "goin", "nothin", "somethin", "doin", "bein", "gettin", "comin",
             "oh", "ok", "okay", "hi", "hey", "yo", "ha", "haha", "hahaha", "hahahaha", "ah", "ahh",
             "eh", "um", "umm", "uh", "uhh", "ya", "yea", "yeah", "yep", "yup", "nah", "nope", "oof",
             "hmm", "hmmm", "ugh", "meh", "aww", "awww", "ooh", "yay", "wow", "whoa", "woah", "lol",
@@ -813,6 +853,7 @@ class SpellEngine(
         )
 
         val COMMON_MISSPELLINGS: Map<String, String> = mapOf(
+            "juts" to "just",
             "teh" to "the",
             "hte" to "the",
             "adn" to "and",
@@ -926,6 +967,7 @@ class SpellEngine(
         )
 
         val PHRASE_SPLITS: Map<String, String> = mapOf(
+            "letme" to "let me",
             "inthe" to "in the",
             "thankyou" to "thank you",
             "onmyway" to "on my way",
@@ -949,5 +991,153 @@ class SpellEngine(
             "needto" to "need to",
             "tryingto" to "trying to",
         )
+    }
+}
+
+private class DeleteIndex(private val words: Array<String>) {
+    private val table: IntArray
+    private val encoded: IntArray
+    private val offsets: IntArray
+    private val values: IntArray
+
+    init {
+        var total = 0
+        for (w in words) if (w.length in 2..255) total += w.length
+        var cap = 16
+        while (cap < total / 2 + 16) cap = cap shl 1
+        var slots = IntArray(cap)
+        var keys = IntArray(maxOf(16, total / 2))
+        var counts = ByteArray(keys.size)
+        var size = 0
+
+        for (idx in words.indices) {
+            val w = words[idx]
+            if (w.length !in 2..255) continue
+            for (pos in w.indices) {
+                var h = 0
+                for (k in w.indices) if (k != pos) h = 31 * h + w[k].code
+                if ((size + 1) * 10 >= slots.size * 7) {
+                    val bigger = IntArray(slots.size * 2)
+                    for (entry in 0 until size) {
+                        val e = keys[entry]
+                        val ew = words[e ushr 8]
+                        val ep = e and 255
+                        var eh = 0
+                        for (k in ew.indices) if (k != ep) eh = 31 * eh + ew[k].code
+                        var s = mix(eh) and (bigger.size - 1)
+                        while (bigger[s] != 0) s = (s + 1) and (bigger.size - 1)
+                        bigger[s] = entry + 1
+                    }
+                    slots = bigger
+                }
+                var s = mix(h) and (slots.size - 1)
+                var found = -1
+                while (slots[s] != 0) {
+                    val entry = slots[s] - 1
+                    if (sameDeletion(keys[entry], w, pos)) { found = entry; break }
+                    s = (s + 1) and (slots.size - 1)
+                }
+                if (found < 0) {
+                    if (size == keys.size) {
+                        keys = keys.copyOf(keys.size * 2)
+                        counts = counts.copyOf(counts.size * 2)
+                    }
+                    found = size++
+                    keys[found] = (idx shl 8) or pos
+                    slots[s] = found + 1
+                }
+                if (counts[found] < 14) counts[found] = (counts[found] + 1).toByte()
+            }
+        }
+
+        encoded = keys.copyOf(size)
+        offsets = IntArray(size + 1)
+        for (i in 0 until size) offsets[i + 1] = offsets[i] + counts[i]
+        values = IntArray(offsets[size])
+        val cursor = offsets.copyOf(size)
+        for (idx in words.indices) {
+            val w = words[idx]
+            if (w.length !in 2..255) continue
+            for (pos in w.indices) {
+                var h = 0
+                for (k in w.indices) if (k != pos) h = 31 * h + w[k].code
+                var s = mix(h) and (slots.size - 1)
+                while (slots[s] != 0) {
+                    val entry = slots[s] - 1
+                    if (sameDeletion(encoded[entry], w, pos)) {
+                        if (cursor[entry] < offsets[entry + 1]) values[cursor[entry]++] = idx
+                        break
+                    }
+                    s = (s + 1) and (slots.size - 1)
+                }
+            }
+        }
+
+        // Keep the final hash table only as large as needed.
+        var finalCap = 16
+        while (finalCap * 10 < size * 13) finalCap = finalCap shl 1
+        if (finalCap < slots.size) {
+            val smaller = IntArray(finalCap)
+            for (entry in 0 until size) {
+                val e = encoded[entry]
+                val ew = words[e ushr 8]
+                val ep = e and 255
+                var eh = 0
+                for (k in ew.indices) if (k != ep) eh = 31 * eh + ew[k].code
+                var s = mix(eh) and (smaller.size - 1)
+                while (smaller[s] != 0) s = (s + 1) and (smaller.size - 1)
+                smaller[s] = entry + 1
+            }
+            table = smaller
+        } else {
+            table = slots
+        }
+    }
+
+    fun addTo(key: String, out: MutableSet<Int>) {
+        var s = mix(key.hashCode()) and (table.size - 1)
+        while (table[s] != 0) {
+            val entry = table[s] - 1
+            val e = encoded[entry]
+            val w = words[e ushr 8]
+            val pos = e and 255
+            if (w.length - 1 == key.length) {
+                var j = 0
+                var equal = true
+                for (k in w.indices) {
+                    if (k == pos) continue
+                    if (w[k] != key[j++]) { equal = false; break }
+                }
+                if (equal) {
+                    for (v in offsets[entry] until offsets[entry + 1]) out.add(values[v])
+                    return
+                }
+            }
+            s = (s + 1) and (table.size - 1)
+        }
+    }
+
+    private fun sameDeletion(e: Int, other: String, otherPos: Int): Boolean {
+        val w = words[e ushr 8]
+        val pos = e and 255
+        if (w.length != other.length) return false
+        var i = 0
+        var j = 0
+        while (i < w.length) {
+            if (i == pos) { i++; continue }
+            if (j == otherPos) j++
+            if (w[i] != other[j]) return false
+            i++
+            j++
+        }
+        return true
+    }
+
+    private fun mix(h: Int): Int {
+        var x = h
+        x = x xor (x ushr 16)
+        x *= 0x7feb352d
+        x = x xor (x ushr 15)
+        return x
     }
 }

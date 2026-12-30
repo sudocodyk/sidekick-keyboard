@@ -58,10 +58,18 @@ class PreferencesStore(context: Context) {
      * (for example "rhat" learned by v1.1.0), and drops pending auto-learn counts for
      * the same kind of word. Capitalized names and words the engine does not correct stay.
      */
-    private fun migrateLearnedTyposIfNeeded() {
+    /** Reads saved words without loading the dictionary; used while the IME loads in background. */
+    fun loadPersonalWordsDeferred(): Set<String> =
+        prefs.getStringSet(KEY_PERSONAL_WORDS, emptySet())?.toSet() ?: emptySet()
+
+    fun migrateLearnedTypos(engine: SpellEngine) = synchronized(MIGRATION_LOCK) {
+        migrateLearnedTyposIfNeeded(engine)
+    }
+
+    private fun migrateLearnedTyposIfNeeded(preloaded: SpellEngine? = null): Unit = synchronized(MIGRATION_LOCK) {
         if (prefs.getBoolean(KEY_LEARNED_TYPO_MIGRATION, false)) return
         val engine = try {
-            appContext.assets.open("en_words.tsv").use { SpellEngine.loadFromStream(it) }
+            preloaded ?: appContext.assets.open("en_words.tsv").use { SpellEngine.loadFromStream(it) }
         } catch (_: Exception) {
             return
         }
@@ -154,6 +162,7 @@ class PreferencesStore(context: Context) {
     }
 
     companion object {
+        private val MIGRATION_LOCK = Any()
         private const val PREFS_NAME = "sidekick_qwerty_prefs"
         private const val KEY_DOUBLE_SPACE = "double_space_period"
         private const val KEY_AUTOCORRECT = "autocorrect_on_space"

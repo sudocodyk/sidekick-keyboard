@@ -9,9 +9,13 @@ import java.io.InputStreamReader
  * for common pairs (its/it's, their/there) and context-aware candidate ranking.
  */
 class BigramPredictor(
-    private val bigrams: Map<String, List<String>>,
+    private var bigrams: Map<String, List<String>>,
 ) {
     val size: Int get() = bigrams.size
+
+    fun install(loaded: BigramPredictor) {
+        bigrams = loaded.bigrams
+    }
 
     fun predictNext(
         previousWord: String,

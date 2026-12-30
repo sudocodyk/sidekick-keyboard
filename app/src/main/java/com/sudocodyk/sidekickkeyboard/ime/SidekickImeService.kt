@@ -4,6 +4,8 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.SharedPreferences
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.inputmethodservice.InputMethodService
 import android.view.KeyEvent
 import android.view.View
@@ -37,6 +39,9 @@ class SidekickImeService : InputMethodService() {
     private lateinit var controller: TypingSessionController
     private lateinit var keyRouter: PhysicalKeyRouter
     private var barView: SidekickBarView? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var destroyed = false
+    private var dictionaryLoading = true
     private val clipboardHistory = ClipboardHistoryStore()
     private var clipboardManager: ClipboardManager? = null
     private var lastSeenClip: String? = null
@@ -55,17 +60,9 @@ class SidekickImeService : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         prefsStore = PreferencesStore(this)
-        val personalWords = prefsStore.loadPersonalWords()
-        spellEngine = assets.open("en_words.tsv").use { stream ->
-            SpellEngine.loadFromStream(stream, personalWords)
-        }
-        bigramPredictor = try {
-            assets.open("en_bigrams.tsv").use { stream ->
-                BigramPredictor.loadFromStream(stream)
-            }
-        } catch (_: Exception) {
-            BigramPredictor.empty()
-        }
+        // Start immediately with a usable controller; load the dictionary off the main thread.
+        spellEngine = SpellEngine(emptyList(), prefsStore.loadPersonalWordsDeferred())
+        bigramPredictor = BigramPredictor.empty()
         val (autoCounts, autoCasing) = prefsStore.loadAutoLearnState()
         personalDictionary = PersonalDictionary(autoCounts, autoCasing)
         textShortcutStore = TextShortcutStore(prefsStore.loadTextShortcuts())
@@ -89,13 +86,48 @@ class SidekickImeService : InputMethodService() {
         )
         keyRouter = PhysicalKeyRouter(controller)
         controller.settings = prefsStore.loadSettings()
+        controller.setDictionaryLoading()
+        startDictionaryLoad()
         prefsStore.registerListener(prefListener)
         clipboardManager = getSystemService(ClipboardManager::class.java)?.also {
             it.addPrimaryClipChangedListener(clipListener)
         }
     }
 
+    private fun startDictionaryLoad() {
+        Thread({
+            try {
+                val loaded = assets.open("en_words.tsv").use { SpellEngine.loadFromStream(it) }
+                val bigrams = try {
+                    assets.open("en_bigrams.tsv").use { BigramPredictor.loadFromStream(it) }
+                } catch (_: Exception) {
+                    BigramPredictor.empty()
+                }
+                prefsStore.migrateLearnedTypos(loaded)
+                mainHandler.post {
+                    if (destroyed) return@post
+                    spellEngine.installDictionary(loaded)
+                    bigramPredictor.install(bigrams)
+                    dictionaryLoading = false
+                    val (counts, casing) = prefsStore.loadAutoLearnState()
+                    // Keep the persisted migration result; no new auto-learning is recorded here.
+                    for (word in personalDictionary.snapshotCounts().keys) {
+                        if (word !in counts) personalDictionary.clearCandidate(word)
+                    }
+                    spellEngine.setPersonalWords(prefsStore.loadPersonalWordsDeferred())
+                    controller.onDictionaryLoaded(currentTextPort())
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("SidekickIme", "Dictionary load failed; typing continues without autocorrect", e)
+            } catch (e: OutOfMemoryError) {
+                android.util.Log.e("SidekickIme", "Not enough memory to load dictionary", e)
+            }
+        }, "SidekickDictionaryLoader").start()
+    }
+
     override fun onDestroy() {
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         clipboardManager?.removePrimaryClipChangedListener(clipListener)
         prefsStore.unregisterListener(prefListener)
         super.onDestroy()
@@ -409,7 +441,9 @@ class SidekickImeService : InputMethodService() {
     private fun reloadPreferences() {
         val settings = prefsStore.loadSettings()
         controller.settings = settings
-        spellEngine.setPersonalWords(prefsStore.loadPersonalWords())
+        spellEngine.setPersonalWords(
+            if (dictionaryLoading) prefsStore.loadPersonalWordsDeferred() else prefsStore.loadPersonalWords()
+        )
         textShortcutStore.replaceAll(prefsStore.loadTextShortcuts())
         barView?.applyTheme(settings.theme)
     }

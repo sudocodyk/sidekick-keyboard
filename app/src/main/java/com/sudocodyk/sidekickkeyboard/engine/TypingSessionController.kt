@@ -34,6 +34,16 @@ class TypingSessionController(
     private val onAutoLearnStateChanged: () -> Unit = {},
 ) {
     var settings: KeyboardSettings = KeyboardSettings()
+    private var dictionaryReady: Boolean = true
+
+    fun setDictionaryLoading() {
+        dictionaryReady = false
+    }
+
+    fun onDictionaryLoaded(port: TextPort?) {
+        dictionaryReady = true
+        if (composing.isNotEmpty() && port != null) refreshSuggestions(port)
+    }
     var inputPolicy: InputTypeGuard.Policy = InputTypeGuard.Policy(
         allowAutocorrect = true,
         allowAutoCap = true,
@@ -206,7 +216,7 @@ class TypingSessionController(
         finalWord: String,
         trailing: String,
     ): UndoState.Autocorrect? {
-        if (prevWord.isNullOrEmpty() || !settings.autocorrectOnSpace || !inputPolicy.allowAutocorrect) return null
+        if (!dictionaryReady || prevWord.isNullOrEmpty() || !settings.autocorrectOnSpace || !inputPolicy.allowAutocorrect) return null
         val key = prevWord.lowercase() to finalWord.lowercase()
         val replacementPrev = CONTEXT_PHRASE_FIXES[key]
         val replacementCur = CONTEXT_CURRENT_FIXES[key]
@@ -418,6 +428,7 @@ class TypingSessionController(
      *   so one accidental Backspace cannot permanently keep "rhat" or "ans".
      */
     private fun noteRejection(word: String, deliberateTap: Boolean) {
+        if (!dictionaryReady) return
         val lower = word.lowercase()
         if (lower.isEmpty() || spellEngine.isKnownWord(lower)) return
         val obvious = LearnedTypoFilter.isObviousTypo(spellEngine, lower)
@@ -604,6 +615,7 @@ class TypingSessionController(
     }
 
     private fun evaluateSuggestions(word: String, port: TextPort): SuggestionResult {
+        if (!dictionaryReady) return SuggestionResult(word, word, false, emptyList())
         if (inputPolicy.allowAutocorrect) {
             val shortcut = textShortcutStore?.lookup(word)
             if (shortcut != null) {
