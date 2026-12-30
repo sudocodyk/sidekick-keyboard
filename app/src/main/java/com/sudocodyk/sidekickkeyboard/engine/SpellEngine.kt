@@ -171,6 +171,10 @@ class SpellEngine(
         }
 
         if (unusualCaps) {
+            val shiftFix = accidentalShiftCorrection(rawWord)
+            if (shiftFix != null) {
+                return buildPills(rawWord, shiftFix, autocorrectEnabled, emptyList())
+            }
             return buildPillsForValid(rawWord, emptyList())
         }
 
@@ -375,9 +379,83 @@ class SpellEngine(
             }
         }
 
+        // Fallback for remaining lowercase everyday typos. Existing confident corrections above
+        // keep their priority.
+        if (lower.length >= 3 && rawWord.none { it.isUpperCase() }) {
+            val ranked = ArrayList<Pair<Candidate, Double>>()
+            val fallbackCandidates = if (lower.length in 4..12) {
+                val expanded = scoredCandidates(lower, previousWord, bigramPredictor, boostOmissions = true, includeCombined = true)
+                // Keep all original candidates, including the original scoring.
+                (scored.take(24) + expanded.take(24)).distinctBy { it.word }
+            } else scored.take(24)
+            for (cand in fallbackCandidates) {
+                val w = cand.word
+                if (w.length < 3 || rankOf(w) >= 5000 || w in NO_NEW_PROFANITY) continue
+                var penalty = when {
+                    cand.edits == 1 && w.length == lower.length + 1 && lower.length <= 6 -> {
+                        if (lower[0] == w[0]) 0.02 else 0.22
+                    }
+                    cand.edits == 1 && w.length + 1 == lower.length && isExtraAdjacentKey(lower, w) -> 0.0
+                    cand.edits == 1 && w.length == lower.length -> {
+                        val diff = lower.indices.filter { lower[it] != w[it] }
+                        if (diff.size != 1) 9.0 else {
+                            val i = diff[0]
+                            val d = QwertyLayout.distance(lower[i], w[i])
+                            val a = lower[i]
+                            val b = w[i]
+                            val vowelSwap = a in "aeiou" && b in "aeiou"
+                            when {
+                                d <= 1.55 -> 0.08
+                                (d <= 2.15 || vowelSwap) && lower.length >= 4 &&
+                                    (i > 0 || lower.length >= 5) -> 0.18
+                                (d <= 2.15 || vowelSwap) && i > 0 && rankOf(w) < 500 -> 0.30
+                                else -> 9.0
+                            }
+                        }
+                    }
+                    cand.edits == 2 && lower.length >= 4 && w.length == lower.length + 1 &&
+                        cand.weighted <= 1.45 && rankOf(w) < 3000 -> 0.12
+                    else -> 9.0
+                }
+                if (penalty < 9.0) {
+                    if (rankOf(w) >= 2500) penalty += 0.12
+                    ranked.add(cand to (cand.score + penalty))
+                }
+            }
+            ranked.sortBy { it.second }
+            val chosen = ranked.firstOrNull()
+            if (chosen != null) {
+                val c = chosen.first
+                val runner = ranked.getOrNull(1)
+                val top = scored.firstOrNull()
+                val confident = (runner == null || runner.second - chosen.second >= 0.08 ||
+                    frequencyOf(c.word) >= 3L * frequencyOf(runner.first.word).coerceAtLeast(1L))
+                // Do not jump over a much better-scoring interpretation of the same typo.
+                val consistent = top == null || c.score - top.score <= (if (top.word.length <= 2) 0.65 else 0.38)
+                if (confident && consistent) {
+                    val cased = applyCasing(rawWord, c.word)
+                    return buildPills(
+                        rawWord,
+                        cased,
+                        autocorrectEnabled && cased != rawWord,
+                        scored.filter { it.word != c.word }.take(2).map { applyCasing(rawWord, it.word) },
+                    )
+                }
+            }
+        }
+
         // 8. Conservative general two-word split fallback for unknown words >= 6 chars
         // when no eligible single-word typo correction matched.
         val capitalized = rawWord.isNotEmpty() && rawWord[0].isUpperCase()
+        if (lower.length == 5 && !capitalized) {
+            val split = findTwoWordSplit(lower)
+            if (split != null) {
+                val parts = split.split(" ")
+                if (parts.all { rankOf(it) < 700 } && scored.none { it.edits == 1 && it.weighted <= 0.95 && rankOf(it.word) < 3000 }) {
+                    return buildPills(rawWord, split, autocorrectEnabled, emptyList())
+                }
+            }
+        }
         if (lower.length >= 6 && !capitalized) {
             val split = findTwoWordSplit(lower)
             if (split != null && scored.none { it.weighted <= 1.2 }) {
@@ -393,6 +471,59 @@ class SpellEngine(
         val casedTop = applyCasing(rawWord, scored.first().word)
         val rest = scored.drop(1).take(2).map { applyCasing(rawWord, it.word) }
         return buildPills(rawWord, casedTop, false, rest)
+    }
+
+
+    /** THe, heLlo, hellO: one accidental Shift. Keep brands, acronyms and camel case. */
+    private fun accidentalShiftCorrection(word: String): String? {
+        if (word.length < 3 || !word.all { it in 'a'..'z' || it in 'A'..'Z' }) return null
+        val lower = word.lowercase()
+        if (lower in CAMEL_CASE_WORDS || word in CAMEL_CASE_WORDS) return null
+        if (isPersonalWord(lower)) return null
+        val idx = wordToIndex[lower] ?: return null
+        if (idx >= 5000) return null
+        val uppers = word.indices.filter { word[it].isUpperCase() }
+        if (uppers.size == 2 && uppers[0] == 0 && uppers[1] == 1 && word.length >= 3) {
+            // Two-letter prefixes such as PCs or IDs are excluded by the pattern below.
+            return word[0] + lower.substring(1)
+        }
+        if (uppers.size == 1 && word.length >= 4) {
+            val i = uppers[0]
+            if (i >= 2) {
+                // Lowercase-initial camel case usually changes case between meaningful words.
+                val left = lower.substring(0, i)
+                val right = lower.substring(i)
+                if (left.length >= 2 && right.length >= 2 &&
+                    rankOf(left) < 8000 && rankOf(right) < 8000 && i != word.length - 1
+                ) return null
+                return lower
+            }
+        }
+        return null
+    }
+
+    fun isKnownPhysicalWord(word: String): Boolean {
+        val lower = word.lowercase()
+        if (isPersonalWord(lower)) return false
+        return rankOf(lower) < 5000 && lower !in NO_NEW_PROFANITY
+    }
+
+    fun physicalJoinedWord(previous: String, current: String): String? {
+        if (previous.isEmpty() || current.isEmpty()) return null
+        if (!previous.all { it.isLetter() } || !current.all { it.isLetter() }) return null
+        if (previous.drop(1).any { it.isUpperCase() } || current.any { it.isUpperCase() }) return null
+        val left = previous.lowercase()
+        val right = current.lowercase()
+        if (isPersonalWord(left) || isPersonalWord(right)) return null
+        val leftKnown = isKnownWord(left)
+        val rightKnown = isKnownWord(right)
+        if (leftKnown && rightKnown) return null
+        if (left.length + right.length < 5) return null
+        val joined = left + right
+        if (!isKnownPhysicalWord(joined)) return null
+        // A single-letter fragment is joined only to an unknown fragment.
+        if ((left.length == 1 && rightKnown) || (right.length == 1 && leftKnown)) return null
+        return applyCasing(previous, joined)
     }
 
     private fun hasRepeatedRun(lower: String): Boolean =
@@ -542,6 +673,7 @@ class SpellEngine(
         previousWord: String? = null,
         bigramPredictor: BigramPredictor? = null,
         boostOmissions: Boolean = true,
+        includeCombined: Boolean = false,
     ): List<Candidate> {
         // The longest dictionary word is well below this limit. Avoid quadratic work on
         // unusually long identifiers.
@@ -613,6 +745,24 @@ class SpellEngine(
             }
         }
 
+        // One missed letter plus one neighbouring-key slip: fix the slip, then look up
+        // dictionary words that contain one additional letter.
+        if (includeCombined && boostOmissions && query.length in 4..12) {
+            val chars = query.toCharArray()
+            val generated = HashSet<Int>()
+            for (i in query.indices) {
+                val original = chars[i]
+                for (neighbor in QwertyLayout.nearKeys(original)) {
+                    chars[i] = neighbor
+                    deleteIndex.addTo(String(chars), generated)
+                }
+                chars[i] = original
+            }
+            for (idx in generated) {
+                if (idx < 6000) candidateIndices.add(idx)
+            }
+        }
+
         if (candidateIndices.isEmpty()) return emptyList()
 
         val maxEdits = if (query.length >= 4) 2 else 1
@@ -634,9 +784,19 @@ class SpellEngine(
                 QwertyLayout.areAdjacentKeys(query[0], cand[0]) -> 0.06
                 else -> 0.22
             }
-            val omissionBonus = if (boostOmissions && query.length >= 4 && cand.length == query.length + 1 &&
-                edits == 1 && query[0] == cand[0]) 0.18 else 0.0
-            val freqBonus = ln(freqs[idx].coerceAtLeast(1L).toDouble()) * 0.125 + omissionBonus
+            val omissionBonus = when {
+                !boostOmissions || edits != 1 || query[0] != cand[0] -> 0.0
+                cand.length == query.length + 1 && query.length >= 4 -> 0.18
+                // Short everyday words often lose a vowel: m-n-y -> many.
+                cand.length == query.length + 1 && query.length == 3 && idx < 1200 &&
+                    omittedLetter(query, cand) in "aeiouy" -> 0.06
+                else -> 0.0
+            }
+            val extraKeyBonus = if (boostOmissions && edits == 1 && query.length == cand.length + 1 &&
+                isExtraAdjacentKey(query, cand)) 0.20 else 0.0
+            val doubledLetterBonus = if (boostOmissions && edits == 1 && cand.length == query.length + 1 &&
+                dropsDoubledLetter(query, cand)) 0.22 else 0.0
+            val freqBonus = ln(freqs[idx].coerceAtLeast(1L).toDouble()) * 0.125 + omissionBonus + extraKeyBonus + doubledLetterBonus
             val contextRank = bigramPredictor?.bigramRank(previousWord, cand) ?: -1
             val contextBonus = when {
                 contextRank == 0 -> 0.55
@@ -746,6 +906,43 @@ class SpellEngine(
             return dp[m][n]
         }
 
+        private val CAMEL_CASE_WORDS = setOf(
+            "iphone", "ipad", "ipod", "imac", "ios", "macos", "youtube", "mcdonald", "mcdonalds",
+            "mcdonald's", "ebay", "paypal", "tiktok", "linkedin", "javascript", "typescript",
+            "github", "gmail", "gcam", "whatsapp", "playstation", "powerpoint", "wordpress",
+            "teenager", "iphones", "ipads", "mcgee", "deandre",
+        )
+
+        private val NO_NEW_PROFANITY = setOf(
+            "fuck", "shit", "cum", "cunt", "dick", "cock", "porn", "ass", "bitch", "tits", "fag", "rape",
+        )
+
+        private fun omittedLetter(typed: String, cand: String): Char {
+            for (i in typed.indices) if (typed[i] != cand[i]) return cand[i]
+            return cand.last()
+        }
+
+        private fun dropsDoubledLetter(typed: String, cand: String): Boolean {
+            var i = 0
+            while (i < typed.length && typed[i] == cand[i]) i++
+            if (cand.removeRange(i, i + 1) != typed) return false
+            return (i > 0 && cand[i - 1] == cand[i]) || (i + 1 < cand.length && cand[i + 1] == cand[i])
+        }
+
+        private fun isExtraAdjacentKey(typed: String, cand: String): Boolean {
+            if (typed.length != cand.length + 1) return false
+            for (i in typed.indices) {
+                if (typed.removeRange(i, i + 1) == cand) {
+                    val c = typed[i]
+                    if (i > 0 && QwertyLayout.areAdjacentKeys(c, typed[i - 1])) return true
+                    if (i + 1 < typed.length && QwertyLayout.areAdjacentKeys(c, typed[i + 1])) return true
+                } else if (i < cand.length && typed[i] != cand[i]) {
+                    return false
+                }
+            }
+            return false
+        }
+
         fun isSinglePlausibleTypo(typed: String, cand: String): Boolean {
             if (typed == cand) return false
             if (typed.length == cand.length) {
@@ -828,6 +1025,7 @@ class SpellEngine(
         )
 
         val EVERYDAY_WHITELIST: Set<String> = setOf(
+            "dev", "devs", "zelle",
             // Walt Disney World attractions and lands, and familiar app and casual words.
             "soarin", "soarin'", "suno", "insta", "welp", "lowkey", "fantasmic", "tiana", "tiana's", "pandora", "kilimanjaro", "kali", "tron", "slinky", "aerosmith", "remy", "remy's", "toontown", "tomorrowland", "fantasyland", "adventureland", "frontierland", "zootopia", "muppetvision", "philharmagic", "figment", "illuminations", "magicband", "magicbands", "fastpass", "peoplemover", "lightcycle", "wookiee", "chewbacca", "chewie", "mandalorian", "grogu", "ahsoka", "ronto", "batuu", "ewok", "dumbo", "cinderella", "barnstormer", "tinkerbell", "ratatouille", "gusteau", "pixar", "caballeros", "maharaja", "satuli", "zurg", "na'vi", "boma", "ohana",
             "www", "net", "edu", "gov", "html", "htm", "css", "jsx", "tsx", "json", "xml", "yaml", "yml", "webp", "svg", "apk", "mp3", "mp4", "txt", "csv", "kts", "exe", "dmg", "gmail", "icloud", "outlook", "hotmail", "protonmail", "github", "youtube", "youtu", "http", "https",
@@ -859,6 +1057,7 @@ class SpellEngine(
         )
 
         val COMMON_MISSPELLINGS: Map<String, String> = mapOf(
+            "tpos" to "typos",
             "juts" to "just",
             "teh" to "the",
             "hte" to "the",

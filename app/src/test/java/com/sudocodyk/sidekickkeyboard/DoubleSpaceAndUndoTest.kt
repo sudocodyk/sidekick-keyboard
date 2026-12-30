@@ -92,7 +92,7 @@ class DoubleSpaceAndUndoTest {
     fun doubleSpaceOutsideWindowDoesNotInsertPeriod() {
         typeWord("hello")
         controller.onSpace(port)
-        nowMs += 900L // > 650 ms
+        nowMs += 5000L // outside the two-second window
         controller.onSpace(port)
         assertEquals("Hello  ", port.fullText)
     }

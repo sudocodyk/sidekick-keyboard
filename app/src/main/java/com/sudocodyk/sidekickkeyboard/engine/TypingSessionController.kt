@@ -77,6 +77,44 @@ class TypingSessionController(
     private var pendingBoundary: PendingBoundary? = null
     private var pendingSnap: PendingSnap? = null
     private var trackedStructured = false
+
+    private data class AltSlip(val actual: String, val intended: String)
+    private var altSlip: AltSlip? = null
+    private var previousFragmentOriginal: String? = null
+    private var previousFragmentCommitted: String? = null
+
+    /** Alt symbols use the physical letter key reported by the router. */
+    fun onAltSymbol(port: TextPort, ch: Char, letter: Char) {
+        val prefix = composing.toString()
+        val canTrack = !isRawInput && dictionaryReady && inputPolicy.allowAutocorrect &&
+            settings.autocorrectOnSpace && prefix.length >= 2 &&
+            prefix.all { it.isLetter() } && altSlip == null &&
+            (ch.isDigit() || ch in ALT_SLIP_SYMBOLS) && !isStructuredToken(port, prefix)
+        onPunctuationOrSymbol(port, ch)
+        if (canTrack) {
+            altSlip = AltSlip(prefix + ch, prefix + letter.lowercaseChar())
+        }
+    }
+
+    private fun applyAltSlip(port: TextPort): UndoState.Autocorrect? {
+        val slip = altSlip
+        altSlip = null
+        if (slip == null || !dictionaryReady || !inputPolicy.allowAutocorrect || !settings.autocorrectOnSpace) return null
+        val wanted = slip.intended
+        val separator = slip.actual.indexOfFirst { !it.isLetter() }
+        if (separator < 2 || slip.actual.length - separator - 1 < 2) return null
+        if (slip.actual.drop(1).any { it.isUpperCase() }) return null
+        if (spellEngine.isPersonalWord(wanted.lowercase()) || !spellEngine.isKnownPhysicalWord(wanted)) return null
+        // Any preceding part of the same whitespace-delimited token means this may be a
+        // link, email, path, handle or identifier.
+        val before = port.getTextBeforeCursor(slip.actual.length + 1).toString()
+        if (before.length > slip.actual.length) {
+            val preceding = before[0]
+            if (!preceding.isWhitespace() && preceding !in "([{\"'") return null
+        }
+        if (!replaceVerified(port, slip.actual, wanted)) return null
+        return UndoState.Autocorrect(slip.actual, wanted, "")
+    }
     private val localText = StringBuilder()
 
     private val isRawInput: Boolean
@@ -108,6 +146,9 @@ class TypingSessionController(
     val isEditorComposingActive: Boolean get() = editorComposingActive
 
     fun resetSession(policy: InputTypeGuard.Policy) {
+        previousFragmentOriginal = null
+        previousFragmentCommitted = null
+        altSlip = null
         inputPolicy = policy
         clearPending()
         trackedStructured = false
@@ -123,6 +164,9 @@ class TypingSessionController(
     }
 
     fun onCursorMovedExternally() {
+        previousFragmentOriginal = null
+        previousFragmentCommitted = null
+        altSlip = null
         clearPending()
         trackedStructured = false
         composing.clear()
@@ -208,7 +252,18 @@ class TypingSessionController(
         return false
     }
 
+    fun canPreserveDoubleSpaceOnRestart(port: TextPort, policy: InputTypeGuard.Policy): Boolean {
+        if (!lastSpaceEligibleForDoubleSpace || !policy.allowDoubleSpacePeriod ||
+            !inputPolicy.allowDoubleSpacePeriod
+        ) return false
+        if ((clock() - lastSpaceAtMs) !in 0..DOUBLE_SPACE_WINDOW_MS) return false
+        return canEndSentenceWithDoubleSpace(port.getTextBeforeCursor(32).toString())
+    }
+
     fun finishComposingForExternalAction(port: TextPort) {
+        previousFragmentOriginal = null
+        previousFragmentCommitted = null
+        altSlip = null
         // Words are already committed plain text; nothing to rewrite.
         clearPending()
         trackedStructured = false
@@ -251,6 +306,9 @@ class TypingSessionController(
 
         // Plain committed text: never a composing span, so editors that drop or delay spans
         // cannot cause duplicated or lost characters.
+        altSlip = altSlip?.let {
+            if (ch.isLetter()) AltSlip(it.actual + ch, it.intended + ch.lowercaseChar()) else null
+        }
         // Track the character BEFORE committing: the editor may report the selection change
         // synchronously from inside commitText.
         if (inputPolicy.allowSuggestions) composing.append(ch)
@@ -378,6 +436,30 @@ class TypingSessionController(
         if (trailing.isNotEmpty()) port.commitText(trailing)
     }
 
+    private fun tryJoinStraySpace(
+        port: TextPort,
+        prevWord: String?,
+        current: String,
+        trailing: String,
+    ): UndoState.Autocorrect? {
+        if (!dictionaryReady || prevWord.isNullOrEmpty() || !settings.autocorrectOnSpace ||
+            !inputPolicy.allowAutocorrect
+        ) return null
+        var joined = spellEngine.physicalJoinedWord(prevWord, current)
+        val originalPrevious = previousFragmentOriginal
+        if (joined == null && originalPrevious != null && previousFragmentCommitted == prevWord) {
+            joined = spellEngine.physicalJoinedWord(originalPrevious, current)
+        }
+        if (joined == null) return null
+        if (textShortcutStore?.lookup(current) != null) return null
+        val old = "$prevWord $current"
+        val before = port.getTextBeforeCursor(old.length + 1).toString()
+        if (!before.endsWith(old)) return null
+        if (before.length > old.length && !before[0].isWhitespace() && before[0] != '(' && before[0] != '"') return null
+        if (!replaceVerified(port, old, joined)) return null
+        return UndoState.Autocorrect(originalTyped = old, committedWord = joined, trailing = trailing)
+    }
+
     private fun maybeApplyContextPhraseFix(
         port: TextPort,
         prevWord: String?,
@@ -450,11 +532,39 @@ class TypingSessionController(
             return
         }
 
+        if (altSlip != null) {
+            val altUndo = applyAltSlip(port)
+            if (altUndo != null) {
+                composing.clear()
+                composingWasAutoCapped = false
+                trackedStructured = false
+                port.commitText(" ")
+                undoState = altUndo.copy(trailing = " ")
+                lastSpaceAtMs = now
+                lastSpaceEligibleForDoubleSpace = inputPolicy.allowDoubleSpacePeriod
+                emitNextWordPredictions(port, altUndo.committedWord)
+                return
+            }
+        }
+
         if (composing.isNotEmpty()) {
             val typed = composing.toString()
             val prevWord = extractPreviousWord(port, composingLength = typed.length)
             composing.clear()
             composingWasAutoCapped = false
+
+            // 0. A stray space inside a word: join only when at least one fragment is unknown.
+            val joinedUndo = if (!wasStructured) tryJoinStraySpace(port, prevWord, typed, " ") else null
+            previousFragmentOriginal = null
+            previousFragmentCommitted = null
+            if (joinedUndo != null) {
+                port.commitText(" ")
+                undoState = joinedUndo
+                lastSpaceAtMs = now
+                lastSpaceEligibleForDoubleSpace = inputPolicy.allowDoubleSpacePeriod
+                emitNextWordPredictions(port, joinedUndo.committedWord)
+                return
+            }
 
             // 1. Custom text shortcuts (e.g. "omw" -> "On my way!") take priority on Space.
             val shortcutExpansion = if (inputPolicy.allowAutocorrect && !wasStructured) {
@@ -469,9 +579,7 @@ class TypingSessionController(
                     trailing = " ",
                 )
                 lastSpaceAtMs = now
-                lastSpaceEligibleForDoubleSpace = inputPolicy.allowDoubleSpacePeriod &&
-                shortcutExpansion.isNotEmpty() &&
-                    isDoubleSpacePrecedingChar(shortcutExpansion.last())
+                lastSpaceEligibleForDoubleSpace = inputPolicy.allowDoubleSpacePeriod
                 emitNextWordPredictions(port, lastTokenOf(shortcutExpansion))
                 return
             }
@@ -485,6 +593,10 @@ class TypingSessionController(
             val finalWord = if (useAutocorrect) suggestion.primary else typed
             val applied = commitReplacement(port, typed, finalWord)
             commitTrailing(port, " ")
+            if (applied && !wasStructured) {
+                previousFragmentOriginal = typed
+                previousFragmentCommitted = finalWord
+            }
 
             if (applied && useAutocorrect && finalWord != typed) {
                 undoState = UndoState.Autocorrect(
@@ -498,42 +610,54 @@ class TypingSessionController(
             }
 
             lastSpaceAtMs = now
-            lastSpaceEligibleForDoubleSpace = !wasStructured && inputPolicy.allowDoubleSpacePeriod &&
-                finalWord.isNotEmpty() && isDoubleSpacePrecedingChar(finalWord.last())
+            lastSpaceEligibleForDoubleSpace = inputPolicy.allowDoubleSpacePeriod
             emitNextWordPredictions(port, lastTokenOf(finalWord))
             return
         }
 
-        if (
-            settings.doubleSpacePeriod &&
-            inputPolicy.allowDoubleSpacePeriod &&
-            lastSpaceEligibleForDoubleSpace &&
-            (now - lastSpaceAtMs) in 0..DOUBLE_SPACE_WINDOW_MS
-        ) {
-            val before = port.getTextBeforeCursor(2).toString()
-            if (before.length == 2 && before[1] == ' ' && isDoubleSpacePrecedingChar(before[0])) {
-                port.deleteSurroundingText(1, 0)
-                port.commitText(". ")
+        val enabled = settings.doubleSpacePeriod && inputPolicy.allowDoubleSpacePeriod
+        val elapsed = now - lastSpaceAtMs
+        if (enabled && lastSpaceEligibleForDoubleSpace && (elapsed in 0..DOUBLE_SPACE_WINDOW_MS)) {
+            val before = port.getTextBeforeCursor(32).toString()
+            if (canEndSentenceWithDoubleSpace(before)) {
                 lastSpaceEligibleForDoubleSpace = false
                 lastSpaceAtMs = 0L
+                port.deleteSurroundingText(1, 0)
+                port.commitText(". ")
+                if (localText.length >= 2 && localText[localText.length - 2] == ' ') {
+                    localText.setCharAt(localText.length - 2, '.')
+                }
                 undoState = UndoState.DoubleSpacePeriod
                 currentSuggestions = null
                 onSuggestionsChanged(null)
                 return
             }
+            // This was the second space. Do not turn a third consecutive space into a period.
+            lastSpaceEligibleForDoubleSpace = false
+            port.commitText(" ")
+            undoState = null
+            lastSpaceAtMs = now
+            currentSuggestions = null
+            onSuggestionsChanged(null)
+            return
         }
 
-        val before = if (inputPolicy.allowDoubleSpacePeriod) port.getTextBeforeCursor(1).toString() else ""
+        // Decide on the second press, using the editor's actual text. This also works when
+        // the cursor was placed by tapping or the first read would have been stale.
+        val existing = if (enabled) port.getTextBeforeCursor(32).toString() else ""
+        val eligible = enabled && canEndSentenceWithDoubleSpace(existing + " ")
+        lastSpaceEligibleForDoubleSpace = eligible
         port.commitText(" ")
         undoState = null
         lastSpaceAtMs = now
-        lastSpaceEligibleForDoubleSpace = inputPolicy.allowDoubleSpacePeriod &&
-            before.length == 1 && isDoubleSpacePrecedingChar(before[0])
         currentSuggestions = null
         onSuggestionsChanged(null)
     }
 
     fun onBackspace(port: TextPort): Boolean {
+        previousFragmentOriginal = null
+        previousFragmentCommitted = null
+        altSlip = null
         if (isRawInput) {
             clearRawState()
             return false
@@ -678,6 +802,9 @@ class TypingSessionController(
     }
 
     fun onPunctuationOrSymbol(port: TextPort, ch: Char) {
+        previousFragmentOriginal = null
+        previousFragmentCommitted = null
+        altSlip = null
         if (isRawInput) {
             clearRawState()
             port.commitText(ch.toString())
@@ -825,6 +952,8 @@ class TypingSessionController(
     }
 
     fun onEnterBeforeDefault(port: TextPort) {
+        previousFragmentOriginal = null
+        previousFragmentCommitted = null
         if (isRawInput) {
             clearRawState()
             return
@@ -838,6 +967,16 @@ class TypingSessionController(
         trackLocal("\n")
         undoState = null
         lastSpaceEligibleForDoubleSpace = false
+        if (altSlip != null) {
+            val altUndo = applyAltSlip(port)
+            if (altUndo != null) {
+                composing.clear()
+                composingWasAutoCapped = false
+                currentSuggestions = null
+                onSuggestionsChanged(null)
+                return
+            }
+        }
         if (composing.isNotEmpty()) {
             val typed = composing.toString()
             val protectedToken = isStructuredToken(port, typed)
@@ -855,6 +994,9 @@ class TypingSessionController(
     }
 
     fun onPickSuggestion(port: TextPort, pill: SuggestionPill) {
+        previousFragmentOriginal = null
+        previousFragmentCommitted = null
+        altSlip = null
         if (isRawInput || !inputPolicy.allowSuggestions) return
         clearPending()
         if ((inputPolicy.allowAutocorrect || inputPolicy.allowAutoCap) &&
@@ -876,12 +1018,14 @@ class TypingSessionController(
 
         undoState = null
         lastSpaceAtMs = clock()
-        lastSpaceEligibleForDoubleSpace = pill.commitText.isNotEmpty() &&
-            isDoubleSpacePrecedingChar(pill.commitText.last())
+        lastSpaceEligibleForDoubleSpace = inputPolicy.allowDoubleSpacePeriod
         emitNextWordPredictions(port, lastTokenOf(pill.commitText))
     }
 
     fun onInsertBarText(port: TextPort, text: String) {
+        previousFragmentOriginal = null
+        previousFragmentCommitted = null
+        altSlip = null
         if (isRawInput) {
             // The user explicitly chose to insert this clipboard item or emoji.
             clearRawState()
@@ -1013,8 +1157,9 @@ class TypingSessionController(
     }
 
     companion object {
-        const val DOUBLE_SPACE_WINDOW_MS = 650L
+        const val DOUBLE_SPACE_WINDOW_MS = 2000L
         const val MAX_SELECTION_LAG = 3
+        private val ALT_SLIP_SYMBOLS = setOf('$', '%', '^', '&', '*', '+', '=', ';', '(', ')', '[', ']', '{', '}', '<', '>')
         private val AUTO_COMMIT_PUNCTUATION = setOf('.', ',', '!', '?', ';', ':')
         private val TOKEN_SEPARATORS = setOf('.', '@', '/', '\\', ':', '_', '#')
         private val CLOSING_OR_SENTENCE_PUNCTUATION = setOf(
@@ -1046,6 +1191,39 @@ class TypingSessionController(
 
         fun isDoubleSpacePrecedingChar(c: Char): Boolean =
             c.isLetterOrDigit() || c == ')' || c == '"' || c == '\'' || c == '\u201D' || c == '\u2019' || c == ']'
+
+        private fun isClosingDelimiter(c: Char): Boolean =
+            c == ')' || c == ']' || c == '}' || c == '"' || c == '\'' ||
+                c == '\u201D' || c == '\u2019' || c == '\u00BB' || c == '\u203A' ||
+                c == '\u300D' || c == '\u300F' || c == '\u3011' || c == '\u300B'
+
+        private fun isEmojiCodePoint(cp: Int): Boolean =
+            cp in 0x1F000..0x1FAFF ||
+                cp in 0x2600..0x27BF ||
+                cp in 0x2300..0x23FF ||
+                cp in 0x2B00..0x2BFF ||
+                cp == 0x00A9 || cp == 0x00AE || cp == 0x203C || cp == 0x2049 ||
+                cp == 0x2122 || cp == 0x2139 || cp == 0x3030 || cp == 0x303D ||
+                cp == 0xFE0F || cp == 0xFE0E || cp == 0x20E3 ||
+                cp in 0xE0020..0xE007F || cp == 0x200D
+
+        fun canEndSentenceWithDoubleSpace(before: String): Boolean {
+            if (!before.endsWith(" ")) return false
+            var end = before.length - 1
+            // Look through closing quotes and brackets: ("hello!") must not gain another period.
+            val hadClosing = end > 0 && isClosingDelimiter(before[end - 1])
+            if (hadClosing) {
+                while (end > 0 && isClosingDelimiter(before[end - 1])) end--
+            }
+            if (end == 0) return false
+            val cp = before.codePointBefore(end)
+            if (Character.isLetterOrDigit(cp) || isEmojiCodePoint(cp)) return true
+            val type = Character.getType(cp)
+            if (type == Character.NON_SPACING_MARK.toInt() || type == Character.COMBINING_SPACING_MARK.toInt()) {
+                return true
+            }
+            return !hadClosing && (cp == '%'.code)
+        }
 
         fun isSmartPunctPrecedingChar(c: Char): Boolean =
             c.isLetterOrDigit() || c == ')' || c == '"' || c == '\'' || c == '\u201D' || c == '\u2019' || c == ']'

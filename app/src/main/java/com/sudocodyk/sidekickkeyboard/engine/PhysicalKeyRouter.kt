@@ -31,6 +31,12 @@ class PhysicalKeyRouter(
                 return
             }
         }
+        if (restarting && inputType == currentInputType && port != null &&
+            controller.canPreserveDoubleSpaceOnRestart(port, policy)
+        ) {
+            controller.inputPolicy = policy
+            return
+        }
         currentInputType = inputType
         consumedKeyCodes.clear()
         controller.resetSession(policy)
@@ -97,6 +103,9 @@ class PhysicalKeyRouter(
         if (isWordChar) {
             val shiftHeld = key.shiftPressed || key.capsLockOn
             controller.onWordChar(port, ch, shiftHeld)
+        } else if (key.altPressed && key.keyCode in 29..54) {
+            // Android KEYCODE_A (29) through KEYCODE_Z (54).
+            controller.onAltSymbol(port, ch, ('a'.code + key.keyCode - 29).toChar())
         } else {
             controller.onPunctuationOrSymbol(port, ch)
         }

@@ -18,12 +18,34 @@ object QwertyLayout {
         'b' to (4.85 to 2.0), 'n' to (5.85 to 2.0), 'm' to (6.85 to 2.0),
     )
 
+    fun distance(a: Char, b: Char): Double {
+        val ca = coords[a] ?: return 10.0
+        val cb = coords[b] ?: return 10.0
+        return hypot(ca.first - cb.first, ca.second - cb.second)
+    }
+
+    private val nearKeys: Map<Char, String> = coords.keys.associateWith { a ->
+        coords.keys.filter { b -> areAdjacentKeys(a, b) }.joinToString("")
+    }
+
+    fun nearKeys(c: Char): String = nearKeys[c] ?: ""
+
+    /** Keys directly above or below each other on the compact physical keyboard. */
+    fun areVerticalNeighbors(a: Char, b: Char): Boolean {
+        if (a == b) return false
+        val ca = coords[a] ?: return false
+        val cb = coords[b] ?: return false
+        return kotlin.math.abs(ca.second - cb.second) == 1.0 &&
+            kotlin.math.abs(ca.first - cb.first) <= 0.55
+    }
+
     fun substitutionCost(a: Char, b: Char): Double {
         if (a == b) return 0.0
         val ca = coords[a] ?: return 1.0
         val cb = coords[b] ?: return 1.0
         val dist = hypot(ca.first - cb.first, ca.second - cb.second)
         return when {
+            areVerticalNeighbors(a, b) -> 0.40
             dist <= 1.15 -> 0.45
             dist <= 1.55 -> 0.65
             else -> 1.0
